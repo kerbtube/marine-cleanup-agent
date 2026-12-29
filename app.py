@@ -1,11 +1,7 @@
 # -*- coding: utf-8 -*-
-# 해양쓰레기 수거 우선순위 안내 에이전트 / 3팀
-# 담당: 박수아 (Streamlit UI · Folium 지도)
-# 최초 설치: python -m pip install streamlit folium streamlit-folium requests
-# 실행: python -m streamlit run app.py
-# 백엔드 및 다른 팀원의 파일이 없어도 기본 Mock 모드로 개발 가능하다.
-# Mock 모드의 수치·답변은 가상 예시이며 실제 LLM 호출이나 수거 기록 저장은 하지 않는다.
-
+# 3팀 / Streamlit 화면 담당: 작업 요청, 추천 배정, 승인, 수거 실적 표시
+# python -m streamlit run app.py
+# 기본 Mock 모드는 세션에서만 기록하며 실제 수거 관측 및 계약 정보가 아니다.
 from copy import deepcopy
 from html import escape
 
@@ -15,44 +11,14 @@ import streamlit as st
 from streamlit_folium import st_folium
 
 
-# 공통 스키마 + routing.py가 추가하는 priority_score, rank.
-# 독립 개발을 위해 여기에는 고정 예시를 넣었다. 실제 모드에서는 FastAPI 결과만 사용한다.
-# 앞서 제안한 가상 데이터와 초기 가중치(70:30)를 사용한 값이다.
-MOCK_REGIONS = [
-    {"region_id": "A01", "name": "수거구역 A", "latitude": 35.150,
-     "longitude": 129.120, "density": 0.85, "accessibility": 0.70,
-     "source": "mock", "priority_score": 80.5, "rank": 1},
-    {"region_id": "A03", "name": "수거구역 C", "latitude": 35.145,
-     "longitude": 129.125, "density": 0.95, "accessibility": 0.30,
-     "source": "mock", "priority_score": 75.5, "rank": 2},
-    {"region_id": "A02", "name": "수거구역 B", "latitude": 35.155,
-     "longitude": 129.130, "density": 0.60, "accessibility": 0.90,
-     "source": "mock", "priority_score": 69.0, "rank": 3},
-]
-
-# routing.py 초기 구현에 같은 Mock 입력과 3km 제한을 넣어 얻은 고정 예시.
-# 실제 모드에서는 이 값을 사용하지 않으며, 실제 항행 안전이 확인된 경로가 아니다.
-MOCK_ROUTE = {
-    "ordered_region_ids": ["A01", "A03"],
-    "total_distance_km": 2.2385,
-    "skipped_region_ids": ["A02"],
-    "start": {"latitude": 35.150, "longitude": 129.115},
-    "return_to_start": True,
-    "method": "priority_greedy_haversine"
-}
+from data import MOCK_DATA, get_jobs, get_companies, complete_job, summarize_jobs
+from routing import calculate_priority, plan_dispatch, approve_assignment
 
 DEFAULT_API_URL = "http://127.0.0.1:8000"
 
-
 def request_api(method: str, path: str, payload: dict | None = None):
     """FastAPI와 통신한다. API 키는 프론트엔드에 넣지 않고 백엔드에서 관리한다."""
-    # 형님(agent.py 담당자)과 합의할 초기 엔드포인트 명세:
-    # GET  /regions     -> list[dict] (우선순위가 포함된 구역 데이터)
-    # POST /chat        <- {'message': str}
-    #                    -> {'answer': str, 'regions': list[dict], 'route': dict | None}
-    #                    regions/route를 생략하면 UI는 기존 표시값을 유지한다.
-    # POST /collections <- {'region_id': str, 'note': str}
-    #                    -> {'status': 'ok'} (실제로 수거 기록을 저장한 경우)
+    # 공통 함수 명세(docs/interface.md)의 API를 사용한다.
     url = st.session_state.api_url.rstrip("/") + path
     kwargs = {"json": payload} if payload is not None else {}
     # API 서버가 응답하지 않을 때 무한히 기다리는 일을 막기 위해 timeout을 지정한다.
@@ -159,133 +125,90 @@ def render_map(regions, route=None):
     st.caption("밀집도: 빨강(높음) · 주황(중간) · 초록(낮음) · 회색(미확인)")
 
 
-def render_chat():
-    """채팅 입력과 답변을 연결한다. 대화 이력은 화면 세션에 표시한다."""
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.write(message["content"])
-
-    prompt = st.chat_input("어디부터 수거하면 좋을까요?")
-    if not prompt:
-        return
-
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.write(prompt)
-
-    try:
-        if st.session_state.mode == "mock":
-            # 질문 내용에 대한 실제 추론이 아니다. 채팅과 지도 연결 확인용 고정 응답이다.
-            result = {"answer": "[Mock / 고정 예시] A01을 먼저 방문한 뒤 A03을 방문합니다. "
-                                "이 답변은 LLM이 생성하지 않았습니다.",
-                      "regions": deepcopy(MOCK_REGIONS), "route": deepcopy(MOCK_ROUTE)}
-        else:
-            with st.spinner("에이전트 응답 대기 중..."):
-                result = request_api("POST", "/chat", {"message": prompt})
-        if not isinstance(result, dict) or not isinstance(result.get("answer"), str):
-            raise ValueError("/chat 응답에 문자열 answer가 필요합니다.")
-        if "regions" in result and not isinstance(result["regions"], list):
-            raise ValueError("/chat regions는 리스트여야 합니다.")
-        if "route" in result and result["route"] is not None and not isinstance(result["route"], dict):
-            raise ValueError("/chat route는 dict 또는 null이어야 합니다.")
-        if "regions" in result:
-            st.session_state.regions = result["regions"]
-        if "route" in result:
-            st.session_state.route = result["route"]
-        answer = result["answer"]
-    except (requests.RequestException, ValueError) as error:
-        # 서버 실패 시 Mock 답변을 실제 답변처럼 출력하지 않는다.
-        answer = f"백엔드 응답 오류: {error}"
-
-    st.session_state.messages.append({"role": "assistant", "content": answer})
-    with st.chat_message("assistant"):
-        st.write(answer)
-
-
-def render_collection_form(regions):
-    """현장 수거 완료 기록 UI. Mock 모드의 기록은 현재 화면 세션에만 보관한다."""
-    if not regions:
-        return
-    labels = {region["region_id"]: region["name"] for region in regions}
-    with st.form("collection_form"):
-        region_id = st.selectbox("수거 완료 구역", list(labels), format_func=lambda x: f"{x} - {labels[x]}")
-        note = st.text_input("특이사항 (선택)")
-        submitted = st.form_submit_button("수거 완료 기록")
-    if submitted:
-        record = {"region_id": region_id, "note": note}
-        try:
-            if st.session_state.mode == "api":
-                result = request_api("POST", "/collections", record)
-                if not isinstance(result, dict) or result.get("status") != "ok":
-                    raise ValueError("서버의 저장 성공 응답을 확인할 수 없습니다.")
-                st.success("백엔드에 수거 완료 기록이 저장되었습니다.")
-            else:
-                st.session_state.mock_records.append(record)
-                st.success("Mock 기록 추가 완료 (현재 세션에만 보관).")
-        except (requests.RequestException, ValueError) as error:
-            st.error(f"수거 기록 저장 실패: {error}")
-    if st.session_state.mode == "mock" and st.session_state.mock_records:
-        st.dataframe(st.session_state.mock_records, hide_index=True)
-
 
 def main():
-    # Streamlit은 상호작용할 때 스크립트를 다시 실행하므로 session_state에 상태를 보관한다.
-    st.set_page_config(page_title="해양쓰레기 수거 안내", layout="wide")
-    st.title("해양쓰레기 수거 안내")
-
-    with st.sidebar:
-        mode = st.radio("데이터 연결", ["mock", "api"],
-                        format_func=lambda x: "Mock (독립 개발)" if x == "mock" else "FastAPI (통합)")
-        api_url = st.text_input("백엔드 서버 주소", value=DEFAULT_API_URL, disabled=(mode == "mock"))
-
-    connection = (mode, api_url)
-    # 모드/서버가 바뀌면 기존 Mock 결과를 실제 데이터 화면에 남겨 두지 않는다.
-    if st.session_state.get("connection") != connection:
-        st.session_state.connection = connection
-        st.session_state.mode = mode
-        st.session_state.api_url = api_url
-        st.session_state.regions = deepcopy(MOCK_REGIONS) if mode == "mock" else []
-        st.session_state.route = None
-        st.session_state.messages = []
-        st.session_state.mock_records = []
-
-    if mode == "mock":
-        st.warning("Mock 모드: 가상의 데이터와 고정 답변입니다. 실제 관측 및 수거 업무용이 아닙니다.")
-    elif st.button("구역 데이터 불러오기"):
-        try:
+    st.set_page_config(page_title="해양폐기물 작업 배정", layout="wide")
+    st.title("해양폐기물 수거 작업 배정 및 실적관리")
+    st.warning("시연용 가상 데이터 · 실제 업체 계약/해상 항행 지시 아님")
+    mode = st.sidebar.radio("연결 방식", ["Mock", "FastAPI"])
+    st.session_state.api_url = st.sidebar.text_input("API 주소", DEFAULT_API_URL)
+    if "jobs" not in st.session_state:
+        st.session_state.jobs = get_jobs()
+        st.session_state.companies = get_companies()
+    if mode == "Mock" and st.sidebar.button("시연 초기화"):
+        st.session_state.jobs = get_jobs()
+        st.session_state.companies = get_companies()
+        st.rerun()
+    try:
+        if mode == "Mock":
+            regions = calculate_priority(deepcopy(MOCK_DATA))
+            jobs, companies = st.session_state.jobs, st.session_state.companies
+            plan = plan_dispatch(regions, jobs, companies)
+            report = summarize_jobs(jobs)
+        else:
             regions = request_api("GET", "/regions")
-            if not isinstance(regions, list):
-                raise ValueError("/regions는 list[dict]를 반환해야 합니다.")
-            st.session_state.regions = regions
-            st.session_state.route = None  # 이전 데이터에 대한 경로를 새 구역에 표시하지 않는다.
-        except (requests.RequestException, ValueError) as error:
-            st.error(f"구역 조회 실패: {error}")
-
-    # 오른쪽 채팅을 먼저 실행하여, 이번 응답에서 바뀐 데이터가 왼쪽 지도에 바로 반영되게 한다.
-    map_column, chat_column = st.columns([3, 2])
-    with chat_column:
+            jobs = request_api("GET", "/jobs")
+            companies = request_api("GET", "/companies")
+            plan = request_api("POST", "/dispatch/preview")
+            report = request_api("GET", "/report")
+        cols = st.columns(4)
+        for c, (label, key) in zip(cols, [("배정 대기", "requested"), ("배정 완료", "assigned"),
+                                          ("수거 완료", "completed"), ("누적 수거량(kg)", "collected_kg")]):
+            c.metric(label, report[key])
+        tab1, tab2, tab3 = st.tabs(["구역·작업 현황", "업체 배정", "수거 완료 보고"])
+        with tab1:
+            render_priority_table(regions)
+            render_map(regions)
+            st.subheader("작업 요청 현황")
+            st.dataframe(jobs, hide_index=True)
+        with tab2:
+            st.subheader("기존 계약 업체 및 작업 가능 범위")
+            st.dataframe(companies, hide_index=True)
+            st.subheader("추천 배정안")
+            st.caption("추천은 승인 전까지 작업 상태를 변경하지 않습니다.")
+            if plan["assignments"]:
+                st.dataframe(plan["assignments"], hide_index=True)
+                choices = {f"{a['job_id']} → {a['company_id']}": a for a in plan["assignments"]}
+                selected = choices[st.selectbox("승인할 배정", list(choices))]
+                if st.button("담당자 승인"):
+                    payload = {k: selected[k] for k in ("job_id", "company_id")}
+                    if mode == "Mock":
+                        approve_assignment(regions, jobs, companies, **payload)
+                    else:
+                        request_api("POST", "/dispatch/approve", payload)
+                    st.rerun()
+            else:
+                st.info("추천 가능한 신규 배정이 없습니다.")
+            if plan["unassigned"]:
+                st.subheader("미배정 사유")
+                st.dataframe(plan["unassigned"], hide_index=True)
+        with tab3:
+            assigned = [j["job_id"] for j in jobs if j["status"] == "assigned"]
+            if assigned:
+                with st.form("completion"):
+                    job_id = st.selectbox("완료할 작업", assigned)
+                    kg = st.number_input("실측 수거량(kg)", min_value=0.0, step=1.0)
+                    note = st.text_area("작업 메모")
+                    if st.form_submit_button("완료 보고 등록"):
+                        payload = {"job_id": job_id, "collected_kg": kg, "note": note}
+                        if mode == "Mock":
+                            complete_job(jobs, **payload)
+                        else:
+                            request_api("POST", "/collections", payload)
+                        st.rerun()
+            else:
+                st.info("승인된 작업이 없습니다.")
+            st.dataframe([j for j in jobs if j["status"] == "completed"], hide_index=True)
         st.subheader("현장 안내")
-        render_chat()
-    with map_column:
-        regions = st.session_state.regions
-        if mode == "api" and any(region.get("source") == "mock" for region in regions):
-            st.warning("백엔드에서 전달받은 데이터에 Mock 구역이 포함되어 있습니다.")
-        st.subheader("수거구역 지도")
-        render_map(regions, st.session_state.route)
-        st.subheader("수거 우선순위")
-        render_priority_table(regions)
-        st.subheader("수거 완료 기록")
-        render_collection_form(regions)
-
-
-# -------------------- 담당자 개선 TODO --------------------
-# 1. Mock 모드로 지도/순위표/채팅/완료 기록이 보이는지 먼저 실행한다.
-# 2. 구역 선택, 검색, 표시 항목 등 팀이 실제 필요로 하는 UI만 추가한다.
-# 3. agent.py의 FastAPI 엔드포인트가 준비되면 API 모드로 전환해 응답 형식을 검증한다.
-#    - 서버가 꺼져 있을 때, 구역이 없을 때, route=null일 때도 확인한다.
-# 4. 시연 발표에서는 데이터 출처 및 실제 항행 경로가 아니라는 한계를 반드시 표시한다.
-# 5. API 키를 이 파일이나 브라우저 화면, GitHub에 기록하지 않는다.
-# ----------------------------------------------------------
+        st.caption("초기 버전: 규칙 기반 설명. 자연어 LangGraph 연동은 agent.py 담당 작업.")
+        question = st.text_input("작업 배정 또는 미배정 사유 조회")
+        if st.button("조회") and question.strip():
+            if mode == "Mock":
+                st.json(plan)
+            else:
+                st.write(request_api("POST", "/chat", {"message": question})["answer"])
+    except (ValueError, requests.RequestException, KeyError) as exc:
+        st.error(f"처리 실패: {exc}")
 
 
 if __name__ == "__main__":

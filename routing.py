@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-# 해양쓰레기 수거 우선순위 안내 에이전트 / 3팀
-# 담당: 김윤지 (우선순위 산정 · 경로 최적화)
+# 해양폐기물 수거 작업 배정 및 실적관리 AI 에이전트 / 3팀
+# 담당: 김윤지 (우선순위 산정 · 업체 배정)
 # 실행: python routing.py
 # 기본 구현은 표준 라이브러리만 사용한다. OR-Tools는 이후 필요할 때만 설치한다.
 # agent.py, data.py, LLM API 키가 없어도 이 파일만으로 테스트할 수 있다.
@@ -145,6 +145,49 @@ def optimize_route(regions: list[dict], start: dict, max_distance_km: float) -> 
 #    - 항행 가능 구역 데이터가 없다면 이 결과는 지도상 방문 순서 시안으로만 제시한다.
 # 4. 빈 데이터, 거리 제한 0, 접근 불가 구역, 동일 점수, 거리 제한 초과를 반드시 테스트한다.
 # ----------------------------------------------------------
+
+
+# -------------------- 작업 배정 --------------------
+# 기존 항로 함수는 참고용으로 보존한다. 실제 해상 항행 지시는 이 모듈이 담당하지 않는다.
+def plan_dispatch(regions: list[dict], jobs: list[dict], companies: list[dict]) -> dict:
+    """우선순위 순서로 기존 계약 업체에 가용 작업 슬롯을 배정한다. 입력은 수정하지 않는다."""
+    ranking = {r["region_id"]: r for r in calculate_priority(regions)}
+    remaining = {c["company_id"]: c["capacity_jobs"] for c in companies}
+    for job in jobs:
+        if job["status"] == "assigned" and job["company_id"] in remaining:
+            remaining[job["company_id"]] -= 1
+    assignments, unassigned = [], []
+    pending = [j for j in jobs if j["status"] == "requested"]
+    pending.sort(key=lambda j: (ranking.get(j["region_id"], {}).get("rank") or math.inf, j["job_id"]))
+    for job in pending:
+        region = ranking.get(job["region_id"])
+        if not region or region["rank"] is None:
+            unassigned.append({"job_id": job["job_id"], "reason": "구역 정보 미확인 또는 접근 불가"})
+            continue
+        eligible = [c for c in companies if c["contract_active"]
+                    and job["region_id"] in c["allowed_region_ids"]
+                    and remaining[c["company_id"]] > 0]
+        if not eligible:
+            unassigned.append({"job_id": job["job_id"], "reason": "계약 범위 또는 가용 작업 슬롯 부족"})
+            continue
+        # 동률이면 ID 순서로 고정. 비용 최적화/공정 배분을 보장하는 알고리즘은 아니다.
+        company = min(eligible, key=lambda c: (-remaining[c["company_id"]], c["company_id"]))
+        remaining[company["company_id"]] -= 1
+        assignments.append({"job_id": job["job_id"], "region_id": job["region_id"],
+                            "company_id": company["company_id"], "priority_score": region["priority_score"],
+                            "reason": "우선순위, 계약 구역, 가용 작업 슬롯 충족"})
+    return {"assignments": assignments, "unassigned": unassigned}
+
+
+def approve_assignment(regions: list[dict], jobs: list[dict], companies: list[dict],
+                       job_id: str, company_id: str) -> dict:
+    """담당자가 승인할 때 최신 배정안을 재검사한 후 작업 상태만 변경한다."""
+    plan = plan_dispatch(regions, jobs, companies)
+    if not any(a["job_id"] == job_id and a["company_id"] == company_id for a in plan["assignments"]):
+        raise ValueError("유효한 최신 배정안이 아닙니다. 배정안을 다시 조회하세요.")
+    job = next(j for j in jobs if j["job_id"] == job_id)
+    job.update(status="assigned", company_id=company_id)
+    return job.copy()
 
 
 if __name__ == "__main__":

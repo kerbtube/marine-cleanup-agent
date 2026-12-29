@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-# 해양쓰레기 수거 우선순위 안내 에이전트 / 3팀
-# 담당: 정재민 (데이터 전처리 · GIS)
+# 해양폐기물 수거 작업 배정 및 실적관리 AI 에이전트 / 3팀
+# 담당: 정재민 (데이터 전처리 · GIS · 작업/업체/실적 데이터)
 # 실행: python data.py
 # 지금은 별도 패키지 없이 실행 가능. 실제 GIS 처리 시 필요하면 geopandas, pandas 설치.
 
@@ -115,6 +115,48 @@ def get_waste_data(region_id: str | None = None) -> list[dict]:
 #    - 정규화에 성공한 뒤 출력 파일을 생성하고, 누락 값 처리 기준을 팀에 공유한다.
 # 5. get_waste_data()를 실행하고 routing.py 담당자에게 실제 반환 샘플을 전달한다.
 # --------------------------------------------------------------------
+
+
+# -------------------- 작업 배정용 가상 데이터 --------------------
+# 실제 지자체 작업 요청 및 기존 계약 업체 명단을 받기 전까지 사용하는 시연용 데이터.
+# capacity_jobs는 동시에 수행 가능한 작업 건수이지 톤수나 실제 작업 능력이 아니다.
+# 실제 연동 시 요청 ID, 관측/신고 시각, 출처, 계약 범위, 업체 가용량을 확인해야 한다.
+def get_jobs() -> list[dict]:
+    return [
+        {"job_id": f"J{i:02}", "region_id": f"A{i:02}", "status": "requested",
+         "company_id": None, "collected_kg": None, "note": "", "source": "mock"}
+        for i in range(1, 4)
+    ]
+
+
+def get_companies() -> list[dict]:
+    return [
+        {"company_id": "C01", "name": "가상 업체 A", "allowed_region_ids": ["A01", "A02"],
+         "capacity_jobs": 1, "contract_active": True},
+        {"company_id": "C02", "name": "가상 업체 B", "allowed_region_ids": ["A03"],
+         "capacity_jobs": 1, "contract_active": True},
+    ]
+
+
+def complete_job(jobs: list[dict], job_id: str, collected_kg: float, note: str = "") -> dict:
+    """배정된 작업만 완료 처리한다. 실적은 실제 입력값이며 밀집도에서 추정하지 않는다."""
+    if not _is_number(collected_kg) or collected_kg < 0:
+        raise ValueError("수거량은 0 이상의 유한한 숫자여야 합니다.")
+    job = next((j for j in jobs if j["job_id"] == job_id), None)
+    if job is None or job["status"] != "assigned":
+        raise ValueError("배정된 작업만 완료할 수 있습니다.")
+    job.update(status="completed", collected_kg=collected_kg, note=note)
+    return job.copy()
+
+
+def summarize_jobs(jobs: list[dict]) -> dict:
+    """중복 입력을 막은 완료 기록만 실적으로 합산한다."""
+    return {
+        "requested": sum(j["status"] == "requested" for j in jobs),
+        "assigned": sum(j["status"] == "assigned" for j in jobs),
+        "completed": sum(j["status"] == "completed" for j in jobs),
+        "collected_kg": sum(j["collected_kg"] for j in jobs if j["status"] == "completed"),
+    }
 
 
 if __name__ == "__main__":
