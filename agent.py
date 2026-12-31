@@ -11,6 +11,9 @@ import csv
 import json
 import math
 import os
+import threading
+import time
+import uuid
 from copy import deepcopy
 from pathlib import Path
 from typing import TypedDict
@@ -35,7 +38,9 @@ WIND_STOP_MS = 10.0  # docs/02 팀 가정값. 예보 최대 풍속에 보수적�
 # 팀 공용 약속. 모델 호출 횟수는 따로 제한하지 않고, 재귀 한도는 그래프 여유값으로만 둔다.
 TOOL_BUDGET = 8
 CHECK_FAILED = "위험 여부를 확인하지 못해 안전을 위해 멈춤"
-HISTORY_KEY = "_marine_v04"
+HISTORY_KEY = "_marine_meta"
+_PROPOSALS = {}
+_LOCK = threading.Lock()
 DAYS = ("수", "목", "금")
 _DAY_ORDER = {day: index for index, day in enumerate(DAYS)}
 PARTS = ("종일", "오전")
@@ -317,9 +322,38 @@ def _describe_constraints(constraints):
     return "적용한 조건: " + ", ".join(parts)
 
 
+def _discard_incident(incident_id):
+    """지정 사건에 묶인 승인 후보를 레지스트리에서 모두 제거한다."""
+    with _LOCK:
+        stale = [key for key, entry in _PROPOSALS.items() if entry["incident"] == incident_id]
+        for key in stale:
+            _PROPOSALS.pop(key, None)
+
+
 def _register_proposal(incident, plan, base_plan):
-    """V0.8에서 검증된 수정안을 승인 레지스트리에 등록한다. V0.5는 자리만 둔다."""
-    return None
+    """검증된 수정안을 사건 ID·기준 계획 지문과 함께 승인 레지스트리에 등록한다.
+
+    같은 사건의 이전 후보는 먼저 제거하고 새 후보로 대체한다.
+    다른 사건의 후보는 유지된다.
+    """
+    fp = _fingerprint(plan)
+    base_fp = (
+        _fingerprint(base_plan)
+        if _plan_shape(base_plan) and base_plan else None
+    )
+    entry = {
+        "incident": incident.incident_id,
+        "base": base_fp,
+        "constraints": deepcopy(incident.constraints),
+        "weather": deepcopy(incident.weather),
+        "created": time.time(),
+    }
+    with _LOCK:
+        stale = [key for key, item in _PROPOSALS.items() if item["incident"] == incident.incident_id]
+        for key in stale:
+            _PROPOSALS.pop(key, None)
+        _PROPOSALS[fp] = entry
+    incident.registered = True
 
 
 def _object(properties, required):
@@ -498,22 +532,32 @@ class _Incident:
         self.ids = set()
         self.signatures = set()
         self.count = 0
+        self.incident_id = uuid.uuid4().hex
+        self.constraints = None
         self.known_budget = not history
         if isinstance(history, list) and history and isinstance(history[-1], dict):
             meta = history[-1].get(HISTORY_KEY)
             if isinstance(meta, dict):
                 count = meta.get("selected_calls")
-                if type(count) is int and 0 <= count <= TOOL_BUDGET:
+                inc_id = meta.get("incident_id")
+                if type(count) is int and 0 <= count <= TOOL_BUDGET and _string(inc_id):
                     self.count = count
+                    self.incident_id = inc_id.strip()
                     self.known_budget = True
+                    raw_constraints = meta.get("constraints")
+                    if raw_constraints is not None:
+                        try:
+                            self.constraints = _parse_constraints(raw_constraints)
+                        except ValueError:
+                            self.constraints = None
         self.status = "handover"
         self.message = "확인한 내용을 담당자에게 넘깁니다."
         self.new_plan = []
         self.weather = {}
         self.failed = set()
-        self.constraints = None
         self.search_error = False
         self.search_empty = False
+        self.registered = False
 
     def record(self, name, args, result):
         self.log.append({"tool": _redact(name), "input": _json(_redact(args)),
@@ -525,15 +569,21 @@ class _Incident:
         self.new_plan = deepcopy(new_plan) if new_plan is not None else []
 
     def result(self, message):
+        if not self.registered:
+            _discard_incident(self.incident_id)
         out_message = self.message
         if self.status != "stop_work" and not self.evidence:
             if self.search_error:
                 out_message += "\n\n※ 지침 검색 서비스 오류로 근거를 확보하지 못했습니다."
             elif self.search_empty:
                 out_message += "\n\n※ 지침 검색에서 관련 근거를 찾지 못했습니다."
+        meta = {
+            "selected_calls": self.count if self.known_budget else None,
+            "incident_id": self.incident_id,
+            "constraints": deepcopy(self.constraints),
+        }
         history = [*self.history, {"role": "user", "content": _redact(message)},
-                   {"role": "assistant", "content": out_message,
-                    HISTORY_KEY: {"selected_calls": self.count if self.known_budget else None}}]
+                   {"role": "assistant", "content": out_message, HISTORY_KEY: meta}]
         return {"status": self.status, "message": out_message, "new_plan": deepcopy(self.new_plan),
                 "evidence": deepcopy(self.evidence), "tool_log": deepcopy(self.log),
                 "history": history}
@@ -675,7 +725,8 @@ def _run_graph(message, incident, model, model_name, handlers):
     tables = _snapshot()
     current_plan = tables.get("plan")
     context = {"previous_dialogue": incident.history, "current_message": message,
-               "current_tables": tables, "selected_calls_used": incident.count}
+               "current_tables": tables, "selected_calls_used": incident.count,
+               "previous_constraints": incident.constraints}
     contents = [types.Content(role="user", parts=[types.Part(text=_json(_redact(context)))])]
 
     def chatbot(state):
