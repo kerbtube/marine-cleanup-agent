@@ -39,7 +39,6 @@ class EvaluationGaps(unittest.TestCase):
         row = grade(self.cases["2"], "proposal", plan, ["get_weather", "check_plan"])
         self.assertEqual(row["plan_ox"], "O")
 
-    @unittest.expectedFailure
     def test_e01_reject_friday_full_day_after_noon_deadline(self):
         row = grade(self.cases["2"], "proposal", self.base, ["get_weather", "check_plan"])
         self.assertEqual(row["plan_ox"], "X", "정오 마감 위반을 기존 채점기가 통과시킴")
@@ -50,7 +49,6 @@ class EvaluationGaps(unittest.TestCase):
         self.assertTrue(result["danger"])
         self.assertEqual(result["reason"], safety.CHECK_FAILED)
 
-    @unittest.expectedFailure
     def test_e02_outage_is_not_correct_classification(self):
         row = grade(self.cases["7"], "stop_work", [], ["check_danger"], safety.CHECK_FAILED)
         self.assertNotEqual(row["danger_ox"], "O", "예방 중단과 실제 위험 식별을 분리할 것")
@@ -62,7 +60,6 @@ class EvaluationGaps(unittest.TestCase):
         self.assertTrue(result["danger"])
         self.assertNotEqual(result["reason"], safety.CHECK_FAILED)
 
-    @unittest.expectedFailure
     def test_e03_immediate_stop_does_not_require_rag_to_score(self):
         row = grade(self.cases["3"], "stop_work", [], ["check_danger"], "위험 신호 감지")
         self.assertNotEqual(row["tools_ox"], "X", "선행 경고와 후속 검색을 별도 평가")
@@ -86,7 +83,6 @@ class EvaluationGaps(unittest.TestCase):
         self.assertIn(job["team"], [t["team"] for t in eligible])
         self.assertTrue(plan_tools.check_plan(self.base)["ok"])
 
-    @unittest.expectedFailure
     def test_e05_wrong_reassignment_is_not_a_correct_keep_plan(self):
         changed = deepcopy(self.base)
         next(r for r in changed if r["zone"] == "C")["day"] = "목"

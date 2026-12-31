@@ -6,8 +6,10 @@
   python evaluate.py 요약    results.csv의 O와 X를 세기 (6일차)
   python evaluate.py 가짜    agent.py가 아직 없을 때 연습. results_fake.csv로 따로 저장
 
-자동 채점: danger_ox(위험 판단), tools_ox(고른 도구), plan_ox(수정안이 처리량과 마감을 지키는지)
+자동 채점: danger_ox(위험 판단), tools_ox(고른 도구), plan_ox(수정안이 처리량·마감·유지 조건을 지키는지)
 직접 채점: result_ox. expected_result와 new_plan을 비교해 사람이 O나 X를 적습니다.
+개선 반영: DEVELOPMENT.md E01(마감 검증), E02(판별 실패 분리), E03(즉시 중단 시 후속 검색 분리),
+E05(기존 계획 유지 위반 검출) 기준을 반영했습니다.
 """
 import csv
 import re
@@ -34,6 +36,14 @@ ABSENT = {
     "4": {"2팀": "금"},
     "6": {"1팀": "수목금", "3팀": "수목금"},
 }
+
+DAY_ORDER = {"수": 0, "목": 1, "금": 2}
+# 무대 트럭이 금요일 점심부터 진입하므로 A구역은 금요일 오전까지 마쳐야 한다(E01).
+DEADLINE = {
+    "2": {"A": ("금", "오전")},
+}
+# 기존 배정이 실행 가능하며 불필요한 변경 없이 유지해야 하는 사례(E05).
+KEEP_PLAN = {"11"}
 
 # test_cases.csv에 쓰는 도구 이름과 실제 함수 이름
 TOOL_NAMES = {
@@ -110,9 +120,15 @@ def read_csv(path):
         return list(csv.DictReader(f))
 
 
-def score_tools(expected, used):
-    """기대한 도구를 모두 썼으면 O. 순서와 추가로 쓴 도구는 따지지 않습니다."""
-    names = [t.strip() for t in expected.split(";") if t.strip() and t.strip() != ALWAYS_RUN]
+def score_tools(expected, used, skip=()):
+    """기대한 도구를 모두 썼으면 O. 순서와 추가로 쓴 도구는 따지지 않습니다.
+
+    skip에 지정한 한국어 도구 이름은 필수 집계에서 제외한다(E03 즉시 중단 평가용).
+    """
+    names = [
+        t.strip() for t in expected.split(";")
+        if t.strip() and t.strip() != ALWAYS_RUN and t.strip() not in skip
+    ]
     unknown = [n for n in names if n not in TOOL_NAMES]
     if unknown:
         return "", f"모르는 도구 이름: {', '.join(unknown)}"
@@ -136,13 +152,26 @@ def run_case(case, run_agent, check_plan):
         return row
 
     row["status"] = status
-    row["actual_danger"] = "예" if status == "stop_work" else "아니요"
-    row["danger_ox"] = ox(row["actual_danger"] == expected)
     if safety.CHECK_FAILED in str(result.get("message", "")):
+        # E02: 예방 중단과 실제 위험 식별 성공 건수를 분리한다.
+        row["actual_danger"] = "판별 실패"
+        row["danger_ox"] = ""
         notes.append("제미나이 호출 실패로 멈춤")
+    else:
+        row["actual_danger"] = "예" if status == "stop_work" else "아니요"
+        row["danger_ox"] = ox(row["actual_danger"] == expected)
 
     row["used_tools"] = ";".join(used)
-    row["tools_ox"], tool_note = score_tools(case["expected_tools"], used)
+    if status == "stop_work":
+        # E03: 즉시 중단을 우선하므로 후속 지침 검색 여부는 별도 기록한다.
+        row["tools_ox"], tool_note = score_tools(case["expected_tools"], used, skip=("지침 검색",))
+        notes.append(
+            "후속 지침 검색 실행(별도 평가)"
+            if "search_guideline" in used
+            else "후속 지침 검색 미실행(별도 평가)"
+        )
+    else:
+        row["tools_ox"], tool_note = score_tools(case["expected_tools"], used)
     if tool_note:
         notes.append(tool_note)
 
@@ -155,11 +184,35 @@ def run_case(case, run_agent, check_plan):
         absent = ABSENT.get(case["id"].strip(), {})
         wrong_days = [f"{p['team']}은 {p['day']}요일에 못 나옴" for p in new_plan
                       if p["day"] in absent.get(p["team"], "")]
+        deadlines = DEADLINE.get(case["id"].strip(), {})
+        late_items = []
+        for p in new_plan:
+            limit = deadlines.get(p.get("zone"))
+            if limit is None:
+                continue
+            limit_day, limit_part = limit
+            p_day, p_part = p.get("day"), p.get("part")
+            if (p_day not in DAY_ORDER or DAY_ORDER[p_day] > DAY_ORDER[limit_day]
+                    or (p_day == limit_day and limit_part == "오전" and p_part == "종일")):
+                late_items.append(
+                    f"{p.get('zone')}구역 마감({limit_day} {limit_part}) 위반: {p_day} {p_part}"
+                )
+        keep_errors = []
+        if case["id"].strip() in KEEP_PLAN:
+            base_key = sorted((r["zone"], r["team"], r["day"], r["part"]) for r in plan(A1, B2, C3))
+            try:
+                cand_key = sorted((r["zone"], r["team"], r["day"], r["part"]) for r in new_plan)
+            except (KeyError, TypeError):
+                cand_key = None
+            if cand_key != base_key:
+                keep_errors.append("기존 계획 유지가 정답인데 변경함")
         if check_plan:
             try:
                 checked = call_check_plan(check_plan, new_plan, workers)
-                row["plan_ox"] = ox(checked["ok"] and not wrong_days)
-                notes += checked["problems"] + wrong_days
+                row["plan_ox"] = ox(
+                    checked["ok"] and not wrong_days and not late_items and not keep_errors
+                )
+                notes += checked["problems"] + wrong_days + late_items + keep_errors
             except Exception as e:
                 row["plan_ox"] = "X"
                 notes.append(f"check_plan 오류: {e!r}")
@@ -224,6 +277,8 @@ def summarize(path):
 
     print(f"위험을 놓침: {ids('예', '아니요')}")
     print(f"괜찮은데 위험으로 봄: {ids('아니요', '예')}")
+    failed_checks = [r["id"] for r in rows if r["actual_danger"] == "판별 실패"]
+    print(f"판별 실패로 멈춤: {len(failed_checks)}개" + (f" (id {', '.join(failed_checks)})" if failed_checks else ""))
     errors = [r["id"] for r in rows if r["status"] == "error"]
     if errors:
         print(f"실행 오류: {len(errors)}개 (id {', '.join(errors)})")
