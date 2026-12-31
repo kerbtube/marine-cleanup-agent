@@ -431,8 +431,13 @@ def _validate_result(name, raw, args):
                 and isinstance(raw.get("results"), list)
                 and raw["found"] == bool(raw["results"])
                 and all(_valid_evidence(item) for item in raw["results"])):
-            return {"found": raw["found"], "results": [
+            cleaned = {"found": raw["found"], "results": [
                 {k: item[k] for k in EVIDENCE_KEYS} for item in raw["results"]]}
+            if not raw["found"] and not raw["results"] and "error" in raw:
+                if not _string(raw.get("error")):
+                    raise ValueError("도구가 팀 합의 반환 규격을 지키지 않았습니다.")
+                cleaned["error"] = raw["error"].strip()
+            return cleaned
     elif name == "check_plan":
         if (isinstance(raw, dict) and type(raw.get("ok")) is bool
                 and isinstance(raw.get("problems"), list)
@@ -758,10 +763,15 @@ def _run_graph(message, incident, model, model_name, handlers):
                                 raw = handlers[name](**deepcopy(checked))
                                 value = _validate_result(name, raw, checked)
                                 payload = {"result": _redact(value)}
-                                if name == "search_guideline" and value["found"]:
-                                    for item in _redact(value["results"]):
-                                        if item not in incident.evidence:
-                                            incident.evidence.append(item)
+                                if name == "search_guideline":
+                                    if "error" in value:
+                                        incident.search_error = True
+                                    elif value["found"]:
+                                        for item in _redact(value["results"]):
+                                            if item not in incident.evidence:
+                                                incident.evidence.append(item)
+                                    else:
+                                        incident.search_empty = True
                                 elif name == "get_weather" and value["ok"]:
                                     incident.weather[checked["day"]] = value
                             except Exception as error:
@@ -820,7 +830,16 @@ def _run_agent(message, history, *, model=None, safety_fn=None, tools=None):
         danger = {"danger": True, "reason": CHECK_FAILED}
     incident.record("check_danger", {"message": message}, {k: danger[k] for k in ("danger", "reason")})
     if danger["danger"]:
-        incident.finish("stop_work", "작업 중지 제안: " + danger["reason"])
+        if danger["reason"].startswith(CHECK_FAILED):
+            incident.finish(
+                "stop_work",
+                "안전 여부를 확인하지 못해 예방 차원에서 작업 중지를 제안합니다: " + danger["reason"],
+            )
+        else:
+            incident.finish(
+                "stop_work",
+                "위험 신호 감지 — 작업 중지를 제안합니다: " + danger["reason"],
+            )
         return incident.result(message)
     if not incident.known_budget:
         incident.finish("handover", "이전 사건의 도구 사용 횟수를 확인할 수 없습니다. 새 요청으로 시작해 주세요.")

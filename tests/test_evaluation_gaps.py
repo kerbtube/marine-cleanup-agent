@@ -71,7 +71,6 @@ class EvaluationGaps(unittest.TestCase):
         with patch.object(rag, "rank", return_value=[]):
             self.assertEqual(rag.search_guideline("질문"), {"found": False, "results": []})
 
-    @unittest.expectedFailure
     def test_e04_caller_can_distinguish_failed_search_from_no_match(self):
         # Only use information actually available to the caller, never parse stdout.
         with patch.object(rag, "rank", return_value=[]):

@@ -165,9 +165,13 @@ def rank(question):
 
 
 def search_guideline(question):
-    """질문과 비슷한 지침을 찾습니다. 못 찾으면 {"found": False, "results": []}
+    """질문과 비슷한 지침을 찾습니다.
 
-    제미나이 호출이 실패해도 멈추지 않고 '못 찾음'으로 돌려주며, 이유는 터미널에 남깁니다.
+    반환값:
+    - 관련 지침을 찾은 경우: {"found": True, "results": [조각, ...]}
+    - 관련 지침이 없는 경우: {"found": False, "results": []}
+    - 검색 중 오류가 난 경우: {"found": False, "results": [], "error": 예외유형명}
+    오류가 발생해도 예외를 올리지 않으며, 이유는 터미널에 남깁니다.
     """
     if not str(question or "").strip():
         return {"found": False, "results": []}
@@ -175,7 +179,7 @@ def search_guideline(question):
         ranked = rank(question)
     except Exception as e:
         print(f"[rag] 검색 실패(문서에 없다는 뜻이 아님): {e}")
-        return {"found": False, "results": []}
+        return {"found": False, "results": [], "error": type(e).__name__}
     results = [chunk for score, chunk in ranked[:TOP_K] if score >= MIN_SCORE]
     return {"found": bool(results), "results": results}
 
