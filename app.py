@@ -112,6 +112,25 @@ def plan_table(plan):
         )
 
 
+def plan_changes(current, new_plan):
+    """기존 계획과 수정 계획을 구역별로 비교한 표 행을 반환한다."""
+    old_by_zone = {row["zone"]: row for row in current} if valid_plan(current) else {}
+    new_by_zone = {row["zone"]: row for row in new_plan} if valid_plan(new_plan) else {}
+    rows = []
+    for zone in sorted(set(old_by_zone) | set(new_by_zone)):
+        old_row = old_by_zone.get(zone)
+        new_row = new_by_zone.get(zone)
+        old_text = f"{old_row['team']} · {old_row['day']} {old_row['part']}" if old_row else "-"
+        new_text = f"{new_row['team']} · {new_row['day']} {new_row['part']}" if new_row else "-"
+        rows.append({
+            "구역": zone,
+            "기존": old_text,
+            "수정안": new_text,
+            "변경": "유지" if old_text == new_text else "변경됨",
+        })
+    return rows
+
+
 def main():
     st.set_page_config(page_title="수거 작전 조율 에이전트", page_icon="🌊", layout="wide")
 
@@ -139,7 +158,7 @@ def main():
     state = st.session_state
     defaults = {"history": [], "result": None, "decision": None,
                 "demo_plan": deepcopy(MOCK_PLAN), "revision": False,
-                "notice": None}
+                "notice": None, "error": None, "lookup": None}
     for key, value in defaults.items():
         if key not in state:
             state[key] = value
@@ -157,13 +176,20 @@ def main():
             ):
                 raise ValueError("알 수 없는 응답 형식")
         except Exception:
-            st.error("에이전트 실행에 실패했습니다. API 키, 인터넷 연결 및 agent.py를 확인해 주세요.")
+            state.result = None
+            state.decision = None
+            state.revision = False
+            state.notice = None
+            state.lookup = None
+            state.error = "에이전트 실행에 실패했습니다. API 키, 인터넷 연결 및 agent.py를 확인해 주세요."
             return
         state.history = result.get("history", [])
         state.result = result
         state.decision = None
         state.revision = False
         state.notice = None
+        state.error = None
+        state.lookup = None
 
     left, right = st.columns([1, 1.4], gap="large")
     with left:
@@ -191,20 +217,30 @@ def main():
             submit(message, new_request=True)
 
         if st.button("새 요청으로 초기화", use_container_width=True):
-            for key in ("history", "result", "decision", "revision", "notice"):
+            for key in ("history", "result", "decision", "revision", "notice", "error", "lookup"):
                 state[key] = deepcopy(defaults[key])
             st.rerun()
 
     with right:
         st.subheader("에이전트 결과")
+        if state.error:
+            st.error(state.error)
         result = state.result
         if result is None:
-            st.info("현장 메시지를 입력하면 확인 결과가 표시됩니다.")
+            if not state.error:
+                st.info("현장 메시지를 입력하면 확인 결과가 표시됩니다.")
             return
 
         status = result["status"]
         answer = str(result.get("message", ""))
         new_plan = result.get("new_plan", [])
+        try:
+            current_live = state.demo_plan if demo else read_plan()
+        except Exception:
+            current_live = None
+        changed = valid_plan(new_plan) and (
+            not valid_plan(current_live) or not same_plan(current_live, new_plan)
+        )
 
         if status == "stop_work":
             st.error("작업 중지 제안 — 담당자 확인 필요")
@@ -216,21 +252,39 @@ def main():
             st.warning("담당자에게 전달할 내용")
             st.write(answer)
         else:
-            st.success("수정 계획 제안")
+            st.success("수정 계획 제안" if changed else "기존 계획 유지")
             st.write(answer)
             if valid_plan(new_plan):
-                st.markdown("**수정된 전체 계획**")
+                st.markdown("**수정된 전체 계획**" if changed else "**현재 계획**")
                 plan_table(new_plan)
+                if valid_plan(current_live):
+                    st.markdown("**변경 내용 비교**")
+                    st.dataframe(plan_changes(current_live, new_plan),
+                                 hide_index=True, use_container_width=True)
+                if not changed:
+                    st.info("기존 계획 유지 — 변경 사항이 없어 승인이 필요하지 않습니다.")
             else:
                 st.error("수정 계획에 A, B, C 세 구역의 정보가 모두 필요합니다.")
 
         st.markdown("**도구 사용 기록**")
         logs = result.get("tool_log") or []
+        selected_count = sum(
+            1 for item in logs
+            if isinstance(item, dict) and item.get("tool") not in ("check_danger", "final_check")
+        )
+        st.caption(f"모델 선택 도구 {selected_count}/8회")
         if not logs:
             st.caption("기록 없음")
         for i, item in enumerate(logs, 1):
             if isinstance(item, dict):
-                with st.expander(f"{i}. {item.get('tool', '도구')}", expanded=True):
+                tool_name = item.get("tool", "도구")
+                if tool_name == "check_danger":
+                    label = f"{i}. 위험 확인(자동)"
+                elif tool_name == "final_check":
+                    label = f"{i}. 최종 검증(자동)"
+                else:
+                    label = f"{i}. 모델 선택 · {tool_name}"
+                with st.expander(label, expanded=False):
                     st.write("입력:", item.get("input", ""))
                     st.write("결과:", item.get("output", ""))
             else:
@@ -246,9 +300,13 @@ def main():
                 st.caption(f"{item.get('source', '')} {item.get('article', '')}")
 
         if state.notice:
-            st.success(state.notice)
-        if status == "proposal" and state.decision is None and valid_plan(new_plan):
-            a, b = st.columns(2)
+            if state.decision == "rejected":
+                st.info(state.notice)
+            else:
+                st.success(state.notice)
+        if (status == "proposal" and changed and state.decision is None
+                and not state.revision and valid_plan(new_plan)):
+            a, b, c = st.columns(3)
             if a.button("승인", type="primary", use_container_width=True):
                 try:
                     if demo:
@@ -257,25 +315,61 @@ def main():
                     else:
                         applied = apply_plan(new_plan)
                         if applied is False or (isinstance(applied, dict) and applied.get("ok") is False):
-                            raise ValueError("저장 실패")
+                            msg = (
+                                applied.get("message")
+                                if isinstance(applied, dict) and applied.get("message")
+                                else "계획 저장에 실패했습니다."
+                            )
+                            state.decision = "save_failed"
+                            state.error = msg
+                            state.notice = None
+                            st.rerun()
                         if not same_plan(read_plan(), new_plan):
                             raise ValueError("계획 저장을 확인할 수 없음")
                         notice = "승인 완료 — plan.csv에 수정 계획이 저장되었습니다."
                     state.decision = "approved"
                     state.notice = notice
+                    state.error = None
                     state.revision = False
                     st.rerun()
                 except Exception:
-                    st.error("계획 저장을 확인하지 못했습니다. plan.csv와 agent.py를 확인하세요.")
-            if b.button("수정 요청", use_container_width=True):
+                    state.decision = "save_failed"
+                    state.error = "계획 저장을 확인하지 못했습니다. plan.csv와 agent.py를 확인하세요."
+                    state.notice = None
+                    st.rerun()
+            if b.button("반려", use_container_width=True):
+                state.decision = "rejected"
+                state.notice = "반려했습니다. plan.csv는 변경되지 않았습니다."
+                state.error = None
+                st.rerun()
+            if c.button("수정 요청", use_container_width=True):
                 state.revision = True
+                st.rerun()
 
-        elif status == "stop_work" and state.decision is None:
-            if st.button("작업 중지 제안 확인", type="primary"):
+        elif status == "stop_work":
+            if state.decision is None and st.button("작업 중지 제안 확인", type="primary"):
                 # 빈 계획을 apply_plan에 전달하면 기존 CSV가 지워질 수 있다.
                 state.decision = "acknowledged"
                 state.notice = "담당자 확인 기록 — 실제 현장 조치 또는 신고는 별도로 진행해야 합니다."
                 st.rerun()
+            if not demo:
+                if st.button("관련 안전 지침 조회", use_container_width=True):
+                    try:
+                        from rag import search_guideline
+                        state.lookup = search_guideline(answer)
+                    except Exception as error:
+                        state.lookup = {"found": False, "results": [], "error": type(error).__name__}
+                    st.rerun()
+                if state.lookup is not None:
+                    st.markdown("**수동 조회 지침**")
+                    if state.lookup.get("found") and state.lookup.get("results"):
+                        for item in state.lookup["results"]:
+                            st.write(item.get("text", ""))
+                            st.caption(f"{item.get('source', '')} {item.get('article', '')}")
+                    elif "error" in state.lookup:
+                        st.warning("검색 서비스 오류 — 근거 미확보")
+                    else:
+                        st.caption("관련 지침 없음")
 
         if status == "need_info" or state.revision:
             label = "추가 정보 답변" if status == "need_info" else "수정 요청 내용"

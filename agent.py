@@ -11,6 +11,7 @@ import csv
 import json
 import math
 import os
+import tempfile
 import threading
 import time
 import uuid
@@ -39,6 +40,7 @@ WIND_STOP_MS = 10.0  # docs/02 팀 가정값. 예보 최대 풍속에 보수적�
 TOOL_BUDGET = 8
 CHECK_FAILED = "위험 여부를 확인하지 못해 안전을 위해 멈춤"
 HISTORY_KEY = "_marine_meta"
+PROPOSAL_TTL_SECONDS = 30 * 60
 _PROPOSALS = {}
 _LOCK = threading.Lock()
 DAYS = ("수", "목", "금")
@@ -943,9 +945,109 @@ def run_agent(message, history):
     return _run_agent(message, history)
 
 
-def apply_plan(new_plan):
-    """V0.5에서는 승인 저장을 잠근다. V0.8에서 검증 후보 원자적 저장을 구현한다.
+def _read_plan_rows():
+    """PLAN_PATH에서 현재 계획을 읽는다. 읽기 실패 시 None을 반환한다."""
+    try:
+        with PLAN_PATH.open(encoding="utf-8-sig", newline="") as file:
+            rows = list(csv.DictReader(file))
+    except (OSError, UnicodeError, csv.Error):
+        return None
+    return rows
 
-    new_plan에 어떤 계획을 넘겨도 plan.csv는 바뀌지 않는다.
+
+def _read_zone_ids():
+    """data/zones.csv에 정의된 구역 ID 집합을 읽는다. 실패 시 None을 반환한다."""
+    try:
+        with (HERE / "data" / "zones.csv").open(encoding="utf-8-sig", newline="") as file:
+            rows = list(csv.DictReader(file))
+    except (OSError, UnicodeError, csv.Error):
+        return None
+    zones = [row.get("zone", "").strip() for row in rows]
+    if not zones or any(not z for z in zones) or len(zones) != len(set(zones)):
+        return None
+    return set(zones)
+
+
+def apply_plan(new_plan):
+    """검증된 제안 계획만 잠금 안에서 최신 데이터로 재검증 후 원자적으로 저장한다.
+
+    목적: 담당자의 명시적 승인 없이 plan.csv가 변경되지 않도록 차단하고,
+        제안 이후 원본 변경·만료·중복 승인·재검증 실패를 저장 직전에 막는다.
+    입력: new_plan은 run_agent가 status="proposal"로 반환한 전체 계획 목록이다.
+    반환: {"ok": bool, "message": str} (재검증 실패 시 problems 포함 가능).
+    부작용: 모든 검사를 통과한 경우에만 임시 파일 교체(os.replace)로 PLAN_PATH를 갱신하고
+        승인 레지스트리를 비운다. 실패 시 기존 파일은 보존한다.
     """
-    return {"ok": False, "message": "V0.5 저장 대기: 승인 저장 기능은 V0.8에서 구현됩니다."}
+    with _LOCK:
+        if (not _plan_shape(new_plan) or not new_plan
+                or any(set(row) != set(PLAN_KEYS) for row in new_plan)):
+            return {"ok": False, "message": "계획 형식이 올바르지 않습니다."}
+        zone_ids = _read_zone_ids()
+        if zone_ids is None:
+            return {"ok": False, "message": "구역 데이터(zones.csv)를 확인할 수 없습니다."}
+        plan_zones = [row["zone"] for row in new_plan]
+        if len(plan_zones) != len(set(plan_zones)) or set(plan_zones) != zone_ids:
+            return {"ok": False, "message": "계획의 구역이 zones.csv와 1:1로 일치하지 않습니다."}
+
+        fp = _fingerprint(new_plan)
+        entry = _PROPOSALS.get(fp)
+        if entry is None:
+            return {"ok": False, "message": "검증된 제안이 아니거나 이미 처리·무효화된 제안입니다."}
+
+        if time.time() - entry["created"] > PROPOSAL_TTL_SECONDS:
+            _PROPOSALS.pop(fp, None)
+            return {"ok": False, "message": "제안이 만료되었습니다. 최신 계획 기준으로 다시 요청해 주세요."}
+
+        current = _read_plan_rows()
+        if not _plan_shape(current) or not current:
+            return {"ok": False, "message": "현재 plan.csv를 읽을 수 없어 저장을 중단했습니다."}
+        current_fp = _fingerprint(current)
+        if entry["base"] is not None and current_fp != entry["base"]:
+            _PROPOSALS.pop(fp, None)
+            return {"ok": False, "message": "제안 이후 계획이 변경되었습니다. 다시 요청해 주세요."}
+        if fp == current_fp:
+            _PROPOSALS.pop(fp, None)
+            return {"ok": False, "message": "기존 계획과 변경 사항이 없어 저장하지 않았습니다."}
+
+        problems, _ = _validate_plan(
+            new_plan, entry["constraints"], _default_tools(), entry["weather"], current
+        )
+        if problems:
+            _PROPOSALS.pop(fp, None)
+            return {
+                "ok": False,
+                "message": "승인 직전 재검증에 실패했습니다: " + "; ".join(problems),
+                "problems": problems,
+            }
+
+        normal = _normal_plan(new_plan)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                dir=PLAN_PATH.parent,
+                suffix=".tmp",
+                delete=False,
+                encoding="utf-8",
+                newline="",
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                writer = csv.DictWriter(tmp, fieldnames=PLAN_KEYS)
+                writer.writeheader()
+                writer.writerows(normal)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, PLAN_PATH)
+        except Exception as error:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            return {"ok": False, "message": f"계획 저장 실패({type(error).__name__}): 기존 계획을 보존했습니다."}
+
+        saved = _read_plan_rows()
+        if not _plan_shape(saved) or not saved or _fingerprint(saved) != fp:
+            return {"ok": False, "message": "저장된 파일 확인에 실패했습니다."}
+        _PROPOSALS.clear()
+        return {"ok": True, "message": "승인한 계획을 저장했습니다."}

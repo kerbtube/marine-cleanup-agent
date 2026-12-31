@@ -50,21 +50,37 @@ class ReviewUI(unittest.TestCase):
         self.submit(self.changed())
         self.assertTrue(self.can_approve())
 
-    @unittest.expectedFailure
     def test_e05_unchanged_plan_has_no_approval_action(self):
         self.submit(self.plan[::-1])
         self.assertFalse(self.can_approve(), "같은 배정을 재저장할 필요가 없음")
 
-    @unittest.expectedFailure
     def test_no_approval_during_revision(self):
         self.submit(self.changed())
         self.click("수정 요청")
         self.assertFalse(self.can_approve(), "수정 요청 후 이전 안이 승인 가능한 상태")
 
-    @unittest.expectedFailure
     def test_failed_new_request_invalidates_old_proposal(self):
         self.submit(self.changed())
         self.agent.run_agent.side_effect = TimeoutError
         self.at.text_area[0].input("다른 요청입니다.")
         self.click("수정안 요청")
         self.assertFalse(self.can_approve(), "새 요청 실패 후 이전 안이 승인 가능한 상태")
+
+    def test_reject_hides_approval_and_skips_apply(self):
+        self.submit(self.changed())
+        self.click("반려")
+        self.assertFalse(self.can_approve())
+        self.agent.apply_plan.assert_not_called()
+
+    def test_reset_clears_result(self):
+        self.submit(self.changed())
+        self.click("새 요청으로 초기화")
+        self.assertIsNone(self.at.session_state["result"])
+        self.assertFalse(self.can_approve())
+
+    def test_apply_plan_failure_message_shown_and_approval_hidden(self):
+        self.agent.apply_plan = Mock(return_value={"ok": False, "message": "X"})
+        self.submit(self.changed())
+        self.click("승인")
+        self.assertTrue(any("X" in err.value for err in self.at.error))
+        self.assertFalse(self.can_approve())

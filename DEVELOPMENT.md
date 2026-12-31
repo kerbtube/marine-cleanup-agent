@@ -7,13 +7,13 @@
 | 단계 | 실제 작업 | tests/에서 확인할 것 | 현재 판정 |
 |---|---|---|---|
 | V0.1 | 팀 제출본을 기준으로 CSV 3개, 지침 10개, 사례 12개, 계획 도구 동작 고정 | test_baseline.py에서 원본 파일 존재, 지침별 파싱, 계획 계산 10건, 날씨 설정 누락을 검사 | 오프라인 13건 통과 |
-| V0.2 | google-genai 클라이언트와 환경변수 연결, Streamlit과 LangGraph를 같은 환경에서 실행 | test_gemini.py의 단일 응답 및 환경별 import 확인 | 키 등록, 실호출 DNS 실패. 환경 통합 대기 |
+| V0.2 | google-genai 클라이언트와 환경변수 연결, Streamlit과 LangGraph를 같은 환경에서 실행 | test_gemini.py의 단일 응답 및 환경별 import 확인 | langgraph 단일 환경 통합 완료(streamlit·pandas 설치). 실호출 미검증 |
 | V0.3 | 수업 예제의 chatbot과 StateGraph를 적용해 모델이 요청한 find_team 인자를 검사하고 결과를 돌려줌 | test_gemini.py에서 모의 응답→실제 팀 검색, 미등록 도구 거부, 실제 함수 호출 확인 | 오프라인 2건 통과. 실호출 DNS 실패 |
 | V0.4 | YARU examples/stategraph_agent.py의 도구 ID 추적, 실행 결과 기록, 분기 재사용. 모델 응답과 함수 결과를 짝지어 재판단 | test_graph.py 17건, test_sdk_contract.py 5건. 여러 도구 선택, 오류 후 인자 교정, 중복 ID, 한 응답에 남은 횟수 이상의 호출, 8번째 결과 전달, SDK HTTP 직렬화, 읽기 전용 계약 | 오프라인 22건 통과. 실 API·UI 통합 미검증 |
 | V0.5 | 입력에서 추출한 구역·요일별 조건을 보존. check_plan 기본 검사 후 장비, 마감, 결원, 가용성 검사. 실패 이유를 모델로 반환 | test_constraints.py 12건. E01 정오, 금요일 결원이 목요일에 미치는 영향, 절단기 미보유, 잘못된 계획 재제출, 변경 없음 유지 | 오프라인 12건 통과(회귀 74건, skip 8, expectedFailure 5) |
 | V0.6 | 실제 safety·rag·weather 연결. 위험 즉시 반환, 근거 원문과 실제 로그만 표시. 예보 풍속과 순간풍속, 강수확률과 강수량 구분 | test_integrations.py 7건. E04 검색 장애/미일치 구분, 원문 보존, CHECK_FAILED 접두 구분, 예보 누락 경고 | 오프라인 7건 통과, E04 expectedFailure 해제(회귀 81건, skip 8, expectedFailure 4) |
 | V0.7 | history로 사건별 제약과 선택 도구 횟수 복원. 보충 답변도 위험 확인. Streamlit 세션마다 승인 대상 분리 | test_history.py 6건. 후속 위험 신호, 조건 이어받기, 재시도 시 횟수 유지, 새 사건 초기화, 후보 무효화 | 오프라인 6건 통과(회귀 87건, skip 8, expectedFailure 4) |
-| V0.8 | 제안 당시 원본과 최신 CSV·조건 비교 후 승인된 경우에만 잠금 안에서 임시 파일을 교체. 변경 없음, 반려, 만료 시 쓰기 금지 | test_review_ui.py 및 test_approval.py 예정. E05, 수정 중 승인 금지, 이전 요청 무효화, 저장 실패·이중 승인·데이터 변경은 임시 폴더에서 검사 | UI 1건 통과, 3건 재현 |
+| V0.8 | 제안 당시 원본과 최신 CSV·조건 비교 후 승인된 경우에만 잠금 안에서 임시 파일을 교체. 변경 없음, 반려, 만료 시 쓰기 금지 | test_review_ui.py 7건 및 test_approval.py 8건. E05, 수정 중 승인 금지, 이전 요청 무효화, 저장 실패·이중 승인·데이터 변경은 임시 폴더에서 검사 | UI 7건·저장 8건 통과, UI expectedFailure 3건 해제(회귀 98건, skip 3, expectedFailure 4) |
 | V0.9 | 수아님과 E01~05 기준 합의 후 12개 현장 사례 및 별도 예외 입력 실행. 실제 호출과 모의 결과 분리 | test_evaluation_gaps.py 10건 재실행. evaluate.py 결과에서 도구, 제약, 위험 판별, result_ox를 각각 검토 | 기존 평가 문제 5건 재현. 실평가 대기 |
 | V1.0 | 새 환경에서 설치→시연→저장→재시작 검증. 변경사항 동결 후 시연 영상·발표자료·한계 정리 | 전체 회귀 검사, 세 장면 독립 실행. 위험 누락·미승인 저장은 0건 목표. 미검증, 장애, 잔여 결함 공개 | 예정 |
 
@@ -97,3 +97,11 @@ finally { Remove-Item Env:MARINE_LIVE_TESTS }
 - 새 사건(`history=[]`)은 새 `incident_id`와 0회로 시작하고, 후속 요청에 `previous_constraints`를 모델 입력 문맥으로 넘긴다.
 - `_PROPOSALS` 레지스트리와 `_LOCK`을 추가해 동일 사건의 새 제안·위험 중단·추가 질문·인계 시 이전 승인 후보만 제거하고, 다른 사건의 후보는 유지한다.
 - `langgraph` 환경 오프라인 회귀: 87건 실행, OK (skipped=8, expected failures=4). 신규 `tests/test_history.py` 6건 통과.
+
+## V0.8 승인 저장·화면 결과 (2026-12-31)
+
+- `agent.py` `apply_plan(new_plan)`을 잠금(`_LOCK`) 아래에서 형식·구역 1:1·등록 여부·TTL(30분)·기준 계획 변경·변경 없음·재검증 순으로 검사한 뒤 임시 파일 `fsync` + `os.replace`로 원자적 저장한다. 저장 성공 후 재검증 및 레지스트리 전체 초기화를 수행한다.
+- `app.py` 최소 수정: 새 요청 실패 시 이전 제안 무효화, 기존·수정안 차이표(`plan_changes`), 변경 없음 시 승인 버튼 비노출, 승인·반려·수정 요청 3버튼(수정 요청 시 승인 비노출), `apply_plan` 실패 메시지 노출 및 재승인 차단, `stop_work` 수동 `관련 안전 지침 조회` 버튼(클릭 시에만 임베딩 API 호출), 도구 기록 접힘 및 `모델 선택 도구 n/8회` 표시, 초기화 시 `error`/`lookup` 초기화.
+- `langgraph` 단일 환경에 `requirements.txt`를 설치(`streamlit-1.69.0`, `pandas-3.1.2`)해 UI 테스트까지 단일 환경에서 실행했다.
+- `tests/test_review_ui.py` 기존 `@unittest.expectedFailure` 3건을 제거하고 반려·초기화·저장 실패 UI 테스트 3건을 추가했다.
+- `langgraph` 환경 오프라인 회귀: 98건 실행, OK (skipped=3, expected failures=4). 신규 `tests/test_approval.py` 8건 및 `test_review_ui.py` 7건 통과.
