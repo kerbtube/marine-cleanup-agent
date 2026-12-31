@@ -248,4 +248,14 @@ python -B evaluate.py
    - `V1.2` 위험 중단(`stop_work`) 시 지침 1회 best-effort 자동 첨부(`agent.py` 약 15줄)
    - `V1.4` `data/plan.csv` 미존재/빈 파일에서 초기 계획 생성·최초 승인 저장(`agent.py` 약 25줄)
    - 위 먹통·장애 대비책 6종 중 선택 반영
-3. 수정 후에는 공용 함수 7개 시그니처, `run_agent` 반환 6키, `data/plan.csv` 해시 불변, 오프라인 회귀 116건(또는 의도적으로 갱신된 테스트 전체) 통과를 확인한다.
+3. 수정 후에는 공용 함수 7개 시그니처, `run_agent` 반환 6키, `data/plan.csv` 해시 불변, 오프라인 회귀 117건(또는 의도적으로 갱신된 테스트 전체) 통과를 확인한다.
+
+## v1.4.2 팀 저장소 단독 투입 호환 보강 (2026-12-31)
+
+- **배경**: 팀 GitHub 저장소(`suahpark0309/Marine-Cleanup-Coordination-Agent`, 커밋 `92e1d35`)의 구형 `pandas` 기반 `plan_tools.py`에는 구역 중복 검사 및 미등록 `workers` 키 검사가 없고, 기존 `tests/test_graph.py`의 `test_unvalidated_proposal_is_not_approvable`는 재시도 중 오류 시 `"미검증"` 문구를 기대한다.
+- **보강 내용(`agent.py` 단독)**:
+  - `_check_zone_coverage`·`_dedup_zone_problems` 추가로 `_validate_plan`에서 `zones.csv` 기준 구역 누락·중복·미등록을 직접 차단하고 구형 `plan_tools.py` 문구와 중복을 정리한다.
+  - `_augment_check_plan_result` 추가로 `check_plan` 도구 응답에서도 구역 중복과 미등록 `workers` 팀 키를 보완해 모델에 반환한다.
+  - `_run_with_model` 예외 처리에서 이미 실패한 제안이 있을 때(`incident.failed`) `"미검증 수정안 재검토 중 모델 또는 실행 환경 오류(...)로 확인을 마치지 못해 담당자에게 넘깁니다."`로 안내한다.
+- **위험 중지 설계 유지**: `stop_work` 시 자동 `search_guideline` 호출은 생략해 팀 저장소 `test_safety_stops_before_model_and_lookup`과 슬라이드 2 설계를 그대로 유지한다.
+- **테스트 추가**: `tests/test_constraints.py` `test_duplicate_zones_and_unknown_workers_caught_even_with_minimal_check_plan` 추가 → 로컬 오프라인 회귀 **117건 OK (`skipped=3`)**.

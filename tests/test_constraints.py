@@ -258,6 +258,34 @@ class ConstraintTests(unittest.TestCase):
         self.assertEqual(model.generate_content.call_count, agent.MAX_FINAL_RETRIES)
         self.assertIn("확정하지 못해", result["message"])
 
+    def test_duplicate_zones_and_unknown_workers_caught_even_with_minimal_check_plan(self):
+        minimal_handlers = _handlers()
+        minimal_handlers["check_plan"] = lambda plan, workers=None: {"ok": True, "problems": []}
+        empty = agent._parse_constraints({})
+
+        dup4 = deepcopy(self.base) + [{"zone": "A", "team": "1팀", "day": "목", "part": "종일"}]
+        dup_problems, _ = agent._validate_plan(dup4, empty, minimal_handlers, {}, self.base)
+        self.assertTrue(any("중복" in p for p in dup_problems), dup_problems)
+
+        missing_problems, _ = agent._validate_plan(self.base[:2], empty, minimal_handlers, {}, self.base)
+        self.assertTrue(any("누락" in p for p in missing_problems), missing_problems)
+
+        model = Mock()
+        model.generate_content.side_effect = [
+            _response(_call("check_plan", {"plan": dup4, "workers": {"없는팀": 2}}, "c1")),
+            _final("handover", "보완 필요"),
+        ]
+        result = agent._run_agent(
+            "중복 구역 확인", [], model=model,
+            safety_fn=Mock(return_value=SAFE), tools=minimal_handlers,
+        )
+        tool_out = json.loads(
+            next(x for x in result["tool_log"] if x["tool"] == "check_plan")["output"]
+        )["result"]
+        self.assertFalse(tool_out["ok"])
+        self.assertTrue(any("중복" in p for p in tool_out["problems"]), tool_out)
+        self.assertTrue(any("없는팀" in p for p in tool_out["problems"]), tool_out)
+
 
 if __name__ == "__main__":
     unittest.main()

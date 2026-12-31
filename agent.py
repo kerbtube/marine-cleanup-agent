@@ -413,6 +413,60 @@ def _check_weather_constraints(
         warnings.append("예보 풍속은 순간풍속이 아니며 강수확률은 강수량이 아님")
 
 
+def _check_zone_coverage(
+    plan: list[dict[str, str]],
+    known_zones: set[str],
+    problems: list[str],
+) -> None:
+    seen_zones: set[str] = set()
+    for row in plan:
+        zone = row["zone"]
+        if zone not in known_zones:
+            problems.append(f"등록되지 않은 구역입니다: {zone}")
+        elif zone in seen_zones:
+            problems.append(f"{zone}구역이 중복 배정되었습니다.")
+        else:
+            seen_zones.add(zone)
+    for zone in sorted(known_zones):
+        if zone not in seen_zones:
+            problems.append(f"{zone}구역의 수거 계획이 누락되었습니다.")
+
+
+def _dedup_zone_problems(problems: list[str]) -> list[str]:
+    unique = list(dict.fromkeys(problems))
+    present = set(unique)
+    filtered = []
+    for item in unique:
+        if item.endswith("구역이 계획에서 빠졌습니다."):
+            zone = item[: -len("구역이 계획에서 빠졌습니다.")]
+            if f"{zone}구역의 수거 계획이 누락되었습니다." in present:
+                continue
+        if item.startswith("알 수 없는 구역입니다: "):
+            zone = item[len("알 수 없는 구역입니다: ") :]
+            if f"등록되지 않은 구역입니다: {zone}" in present:
+                continue
+        filtered.append(item)
+    return filtered
+
+
+def _augment_check_plan_result(value: dict[str, Any], checked: dict[str, Any]) -> dict[str, Any]:
+    problems = list(value["problems"])
+    seen_zones: set[str] = set()
+    for row in checked["plan"]:
+        zone = row["zone"].strip()
+        if zone in seen_zones:
+            problems.append(f"{zone}구역이 중복 배정되었습니다.")
+        seen_zones.add(zone)
+    workers = checked.get("workers")
+    known_teams = _read_team_ids() if isinstance(workers, dict) else None
+    if isinstance(workers, dict) and known_teams is not None:
+        for team in workers:
+            if team not in known_teams and not any(team in p for p in problems):
+                problems.append(f"등록되지 않은 팀입니다: {team}")
+    cleaned = _dedup_zone_problems(problems)
+    return {"ok": not cleaned, "problems": cleaned}
+
+
 def _validate_plan(
     plan: Any,
     constraints: dict[str, list[dict[str, Any]]],
@@ -423,8 +477,9 @@ def _validate_plan(
     """계획 후보를 공용 도구와 현장 조건으로 다시 검사한다.
 
     check_plan이나 find_team 호출 중 예외가 나면 통과시키지 않고 problems에
-    오류 사유를 추가한다. workers 조건은 지정된 요일 중 해당 팀이 plan에
-    실제로 배정된 경우에만 check_plan의 팀 인원 한도에 반영한다.
+    오류 사유를 추가한다. 구역 누락·중복과 미등록 구역도 직접 확인한다.
+    workers 조건은 지정된 요일 중 해당 팀이 plan에 실제로 배정된 경우에만
+    check_plan의 팀 인원 한도에 반영한다.
 
     Args:
         plan: zone, team, day, part 키를 가진 계획 행 목록.
@@ -447,6 +502,7 @@ def _validate_plan(
     team_workers = _read_team_workers()
     known_teams = set(team_workers) if team_workers is not None else None
     workers_map = _collect_worker_overrides(plan, constraints["workers"], team_workers, problems)
+    _check_zone_coverage(plan, known_zones, problems)
 
     try:
         if workers_map:
@@ -466,7 +522,7 @@ def _validate_plan(
     _check_deadline_constraints(by_zone, constraints["deadlines"], known_zones, problems)
     _check_equipment_constraints(by_zone, constraints["equipment"], known_zones, handlers, problems)
     _check_weather_constraints(plan, weather, current_by_zone, problems, warnings)
-    return problems, list(dict.fromkeys(warnings))
+    return _dedup_zone_problems(problems), list(dict.fromkeys(warnings))
 
 
 def _describe_constraints(constraints: dict[str, list[dict[str, Any]]]) -> str:
@@ -1140,6 +1196,9 @@ def _invoke_tool_handler(
         _record_guideline_result(incident, value)
     elif name == "get_weather" and value["ok"]:
         incident.weather[checked["day"]] = value
+    elif name == "check_plan":
+        # 구형 check_plan 구현이 구역 중복이나 미등록 팀 인원을 놓쳐도 모델에 바로 돌려준다.
+        value = _augment_check_plan_result(value, checked)
     return {"result": _redact(value)}
 
 
@@ -1427,10 +1486,14 @@ def _run_with_model(
     except GraphRecursionError:
         incident.finish("handover", "검증을 통과하는 계획을 찾지 못해 담당자에게 넘깁니다.")
     except Exception as error:
-        incident.finish(
-            "handover",
-            f"모델 또는 실행 환경 오류({type(error).__name__})로 확인을 마치지 못했습니다.",
-        )
+        if incident.failed:
+            msg = (
+                f"미검증 수정안 재검토 중 모델 또는 실행 환경 오류({type(error).__name__})로 "
+                "확인을 마치지 못해 담당자에게 넘깁니다."
+            )
+        else:
+            msg = f"모델 또는 실행 환경 오류({type(error).__name__})로 확인을 마치지 못했습니다."
+        incident.finish("handover", msg)
 
 
 def run_agent(message: str, history: list[dict[str, Any]]) -> dict[str, Any]:
