@@ -25,10 +25,11 @@ def response(*parts):
         types.Candidate(content=types.Content(role="model", parts=list(parts)))])
 
 
-def final(status="handover", message="확인 결과 인계", plan=None):
-    return response(types.Part(text=json.dumps({
-        "status": status, "message": message, "new_plan": plan or []
-    }, ensure_ascii=False)))
+def final(status="handover", message="확인 결과 인계", plan=None, constraints=None):
+    payload = {"status": status, "message": message, "new_plan": plan or []}
+    if constraints is not None:
+        payload["constraints"] = constraints
+    return response(types.Part(text=json.dumps(payload, ensure_ascii=False)))
 
 
 def exercise(*responses, message="현장 조건이 변경되었습니다.", history=None,
@@ -50,7 +51,7 @@ def exercise(*responses, message="현장 조건이 변경되었습니다.", hist
 
 
 def selected(result):
-    return [log for log in result["tool_log"] if log["tool"] != "check_danger"]
+    return [log for log in result["tool_log"] if log["tool"] not in ("check_danger", "final_check")]
 
 
 class GraphTests(unittest.TestCase):
@@ -177,10 +178,15 @@ class GraphTests(unittest.TestCase):
 
     def test_unvalidated_proposal_is_not_approvable(self):
         plan = [{"zone": "A", "team": "1팀", "day": "금", "part": "종일"}]
-        result, _, _, _ = exercise(final("proposal", "수정안", plan))
+        result, model, _, _ = exercise(
+            final("proposal", "수정안", plan, constraints={}),
+            final("handover", "보완 불가로 인계"),
+        )
         self.assertEqual(result["status"], "handover")
         self.assertEqual(result["new_plan"], [])
-        self.assertIn("미검증", result["message"])
+        feedback = model.generate_content.call_args_list[1].kwargs["contents"][-1].parts[0].text
+        self.assertIn("final_check", feedback)
+        self.assertIn("누락", feedback)
 
     def test_invalid_tool_result_never_becomes_evidence(self):
         result, _, _, _ = exercise(

@@ -10,7 +10,7 @@
 | V0.2 | google-genai 클라이언트와 환경변수 연결, Streamlit과 LangGraph를 같은 환경에서 실행 | test_gemini.py의 단일 응답 및 환경별 import 확인 | 키 등록, 실호출 DNS 실패. 환경 통합 대기 |
 | V0.3 | 수업 예제의 chatbot과 StateGraph를 적용해 모델이 요청한 find_team 인자를 검사하고 결과를 돌려줌 | test_gemini.py에서 모의 응답→실제 팀 검색, 미등록 도구 거부, 실제 함수 호출 확인 | 오프라인 2건 통과. 실호출 DNS 실패 |
 | V0.4 | YARU examples/stategraph_agent.py의 도구 ID 추적, 실행 결과 기록, 분기 재사용. 모델 응답과 함수 결과를 짝지어 재판단 | test_graph.py 17건, test_sdk_contract.py 5건. 여러 도구 선택, 오류 후 인자 교정, 중복 ID, 한 응답에 남은 횟수 이상의 호출, 8번째 결과 전달, SDK HTTP 직렬화, 읽기 전용 계약 | 오프라인 22건 통과. 실 API·UI 통합 미검증 |
-| V0.5 | 입력에서 추출한 구역·요일별 조건을 보존. check_plan 기본 검사 후 장비, 마감, 결원, 가용성 검사. 실패 이유를 모델로 반환 | test_constraints.py 예정. E01 정오, 금요일 결원이 목요일에 미치는 영향, 절단기 미보유, 잘못된 계획 재제출 | 예정 |
+| V0.5 | 입력에서 추출한 구역·요일별 조건을 보존. check_plan 기본 검사 후 장비, 마감, 결원, 가용성 검사. 실패 이유를 모델로 반환 | test_constraints.py 12건. E01 정오, 금요일 결원이 목요일에 미치는 영향, 절단기 미보유, 잘못된 계획 재제출, 변경 없음 유지 | 오프라인 12건 통과(회귀 74건, skip 8, expectedFailure 5) |
 | V0.6 | 실제 safety·rag·weather 연결. 위험 즉시 반환, 근거 원문과 실제 로그만 표시. 예보 풍속과 순간풍속, 강수확률과 강수량 구분 | test_integrations.py 예정. E02~04, 검색 지연 중 즉시 중단, 예보 누락, 지침 임계값 점검 | 예정 |
 | V0.7 | history로 사건별 제약과 선택 도구 횟수 복원. 보충 답변도 위험 확인. Streamlit 세션마다 승인 대상 분리 | test_history.py 예정. 후속 위험 신호, 정정, 재시도 시 횟수 유지, 새 사건 초기화, 같은 계획의 다른 사건 분리 | 예정 |
 | V0.8 | 제안 당시 원본과 최신 CSV·조건 비교 후 승인된 경우에만 잠금 안에서 임시 파일을 교체. 변경 없음, 반려, 만료 시 쓰기 금지 | test_review_ui.py 및 test_approval.py 예정. E05, 수정 중 승인 금지, 이전 요청 무효화, 저장 실패·이중 승인·데이터 변경은 임시 폴더에서 검사 | UI 1건 통과, 3건 재현 |
@@ -75,3 +75,11 @@ finally { Remove-Item Env:MARINE_LIVE_TESTS }
 - GitHub 기본 브랜치의 plan_tools.py (blob e62bb1f731bad136fc95c2ebc626166b5fad88f9)와 원격 CSV 3종을 임시 폴더에서 검사했다. 장비 제한 없는 목요일 팀 검색, 계산 10건의 판정 및 필수 숫자가 일치했다. 로컬 팀원 파일은 교체하지 않았다.
 - langgraph 환경 62건 중 49건 통과, 5건 기존 문제 재현, 8건 건너뜀. base에서 UI 5건을 별도 실행하여 2건 통과, 3건 기존 문제 재현. 중복 제외 51건 통과, 8건 기존 문제 재현, 3건 API 미검증. 실제 app.py와 agent.py의 위험 단어 중지 경로는 통과했다.
 - Gemini DNS 조회 실패 및 설치 가능한 패키지 미확보로 정상 메시지의 실서비스 통합 검증을 보류한다. 위험 시 지침 검색 채점과 도구 실패의 성공 채점은 역할 2 협의 대상이다. 메타데이터, 읽기 전용 정책 및 V0.5 이후 경계는 V0.4와 같다.
+
+## V0.5 계획 검증 결과 (2026-12-31)
+
+- 최종 응답 JSON에 `constraints`(`workers`, `absent`, `deadlines`, `equipment`)를 추가하고 `_parse_constraints`·`_validate_plan`으로 Python에서 독립 재검증한다.
+- 결원(`workers`)은 지정 `days` 중 해당 팀이 계획에 실제 배정된 요일이 하나라도 있을 때만 적용하는 보수적 규칙을 택했다(같은 팀 중복 시 최소 인원).
+- 검증 실패 시 도구 예산을 소모하지 않고 `final_check` 기록과 함께 모델에 수정 재시도를 요청한다. 동일 실패 후보 재제출 시 `handover`로 중단한다.
+- 기존 계획과 동일하면(행 순서 무시) `변경 없음` 안내와 함께 `proposal`을 반환한다. `apply_plan`은 V0.8 전까지 저장을 거부한다.
+- `langgraph` 환경 오프라인 회귀: 74건 실행, OK (skipped=8, expected failures=5). 신규 `tests/test_constraints.py` 12건 통과.
