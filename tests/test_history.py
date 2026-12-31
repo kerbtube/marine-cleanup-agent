@@ -205,6 +205,37 @@ class HistoryStateTests(unittest.TestCase):
         self.assertNotIn(key_a, agent._PROPOSALS)
         self.assertIn(key_b, agent._PROPOSALS)
 
+    def test_weather_from_first_turn_persists_into_followup_validation(self):
+        windy_handlers = _handlers()
+        windy_handlers["get_weather"] = lambda day: {
+            "ok": True, "day": day, "wind_ms": 12.0 if day == "목" else 3.0, "rain_prob": 10,
+        }
+        model1 = Mock()
+        model1.generate_content.side_effect = [
+            _response(_call("get_weather", {"day": "목"}, "w1")),
+            _final("need_info", "어느 구역을 옮길까요?"),
+        ]
+        first = agent._run_agent(
+            "목요일 날씨 먼저 봐주세요", [], model=model1,
+            safety_fn=Mock(return_value=SAFE), tools=windy_handlers,
+        )
+        self.assertEqual(first["status"], "need_info")
+
+        plan_a_thu = _with_zone(self.base, "A", day="목")
+        model2 = Mock()
+        model2.generate_content.side_effect = [
+            _final("proposal", "A구역 목요일 이동", plan_a_thu, {}),
+            _final("handover", "강풍으로 이동 불가하여 인계"),
+        ]
+        second = agent._run_agent(
+            "A구역을 옮겨 주세요", first["history"], model=model2,
+            safety_fn=Mock(return_value=SAFE), tools=_handlers(),
+        )
+        self.assertEqual(second["status"], "handover")
+        feedback = model2.generate_content.call_args_list[1].kwargs["contents"][-1].parts[0].text
+        self.assertIn("12.0", feedback)
+        self.assertIn("순간풍속 아님", feedback)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -215,6 +215,19 @@ class ConstraintTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 agent._parse_constraints(bad)
 
+    def test_unknown_zone_or_team_in_constraints_fails_validation(self):
+        constraints = agent._parse_constraints({
+            "workers": [{"team": "제1팀", "count": 2, "days": ["금"]}],
+            "absent": [{"team": "제2팀", "days": ["금"]}],
+            "deadlines": [{"zone": "A구역", "day": "금", "part": "오전"}],
+            "equipment": [{"zone": "C구역", "item": "절단기"}],
+        })
+        problems, _ = agent._validate_plan(self.base, constraints, self.handlers, {}, self.base)
+        self.assertTrue(any("제1팀" in p for p in problems), problems)
+        self.assertTrue(any("제2팀" in p for p in problems), problems)
+        self.assertTrue(any("A구역" in p for p in problems), problems)
+        self.assertTrue(any("C구역" in p for p in problems), problems)
+
 
 if __name__ == "__main__":
     unittest.main()

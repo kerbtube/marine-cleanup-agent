@@ -1,4 +1,4 @@
-"""현장 메시지를 받아 해변 수거 계획을 검토하고 승인 저장한다 (V1.0 출시 후보(RC) — 실제 Gemini 연동 미검증).
+"""현장 메시지를 받아 해변 수거 계획을 검토하고 승인 저장한다 (V1.0 출시 후보(RC) — 단건 실연동 확인, 12건 실평가 대기).
 
 새 입력마다 위험 여부(check_danger)를 먼저 확인하고, 안전하면 Gemini가
 예산(사건당 8회, 중복 차단) 안에서 읽기 전용 도구를 자율적으로 선택한다.
@@ -230,9 +230,15 @@ def _validate_plan(plan, constraints, handlers, weather, current_plan):
     if not _plan_shape(plan) or not plan or any(set(row) != set(PLAN_KEYS) for row in plan):
         return ["계획은 zone, team, day, part 4개 키만 가진 비어 있지 않은 행 목록이어야 합니다."], warnings
 
+    known_zones = _read_zone_ids() or {row["zone"] for row in plan}
+    known_teams = _read_team_ids()
+
     workers_map = {}
     for item in constraints["workers"]:
         team, count, days = item["team"], item["count"], item["days"]
+        if known_teams is not None and team not in known_teams:
+            problems.append(f"등록되지 않은 팀 조건입니다: {team}")
+            continue
         if any(row["team"] == team and row["day"] in days for row in plan):
             workers_map[team] = min(workers_map[team], count) if team in workers_map else count
 
@@ -247,12 +253,18 @@ def _validate_plan(plan, constraints, handlers, weather, current_plan):
         problems.append(f"검증 도구 오류({type(error).__name__}): check_plan")
 
     for item in constraints["absent"]:
+        if known_teams is not None and item["team"] not in known_teams:
+            problems.append(f"등록되지 않은 팀 조건입니다: {item['team']}")
+            continue
         for row in plan:
             if row["team"] == item["team"] and row["day"] in item["days"]:
                 problems.append(f"{row['team']}은 {row['day']}요일에 작업할 수 없습니다(현장 보고).")
 
     by_zone = {row["zone"]: row for row in plan}
     for item in constraints["deadlines"]:
+        if item["zone"] not in known_zones:
+            problems.append(f"등록되지 않은 구역 조건입니다: {item['zone']}")
+            continue
         row = by_zone.get(item["zone"])
         if row is None:
             continue
@@ -265,6 +277,9 @@ def _validate_plan(plan, constraints, handlers, weather, current_plan):
             )
 
     for item in constraints["equipment"]:
+        if item["zone"] not in known_zones:
+            problems.append(f"등록되지 않은 구역 조건입니다: {item['zone']}")
+            continue
         row = by_zone.get(item["zone"])
         if row is None:
             continue
@@ -593,6 +608,18 @@ class _Incident:
         self.message = "확인한 내용을 담당자에게 넘깁니다."
         self.new_plan = []
         self.weather = {}
+        if self.known_budget and isinstance(history, list) and history and isinstance(history[-1], dict):
+            raw_weather = (history[-1].get(HISTORY_KEY) or {}).get("weather")
+            if isinstance(raw_weather, dict):
+                for day, val in raw_weather.items():
+                    if day not in DAYS:
+                        continue
+                    try:
+                        checked_weather = _validate_result("get_weather", val, {"day": day})
+                        if checked_weather["ok"]:
+                            self.weather[day] = checked_weather
+                    except ValueError:
+                        continue
         self.failed = set()
         self.search_error = False
         self.search_empty = False
@@ -620,6 +647,7 @@ class _Incident:
             "selected_calls": self.count if self.known_budget else None,
             "incident_id": self.incident_id,
             "constraints": deepcopy(self.constraints),
+            "weather": deepcopy(self.weather),
         }
         history = [*self.history, {"role": "user", "content": _redact(message)},
                    {"role": "assistant", "content": out_message, HISTORY_KEY: meta}]
@@ -1003,6 +1031,19 @@ def _read_zone_ids():
     if not zones or any(not z for z in zones) or len(zones) != len(set(zones)):
         return None
     return set(zones)
+
+
+def _read_team_ids():
+    """data/teams.csv에 정의된 팀 이름 집합을 읽는다. 실패 시 None을 반환한다."""
+    try:
+        with (HERE / "data" / "teams.csv").open(encoding="utf-8-sig", newline="") as file:
+            rows = list(csv.DictReader(file))
+    except (OSError, UnicodeError, csv.Error):
+        return None
+    teams = [row.get("team", "").strip() for row in rows]
+    if not teams or any(not t for t in teams) or len(teams) != len(set(teams)):
+        return None
+    return set(teams)
 
 
 def apply_plan(new_plan):

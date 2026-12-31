@@ -354,9 +354,19 @@ def main():
                 st.rerun()
             if not demo:
                 if st.button("관련 안전 지침 조회", use_container_width=True):
+                    user_msg = next(
+                        (
+                            item.get("content", "")
+                            for item in reversed(state.history or result.get("history") or [])
+                            if isinstance(item, dict) and item.get("role") == "user"
+                            and isinstance(item.get("content"), str)
+                        ),
+                        "",
+                    ).strip()
+                    query = f"{user_msg}\n{answer}" if user_msg else answer
                     try:
                         from rag import search_guideline
-                        state.lookup = search_guideline(answer)
+                        state.lookup = search_guideline(query)
                     except Exception as error:
                         state.lookup = {"found": False, "results": [], "error": type(error).__name__}
                     st.rerun()
@@ -377,7 +387,8 @@ def main():
                 followup = st.text_area(label)
                 if st.form_submit_button("에이전트에게 전달", type="primary"):
                     submit(followup)
-                    st.rerun()
+                    if followup.strip():
+                        st.rerun()
 
 
 if __name__ == "__main__":

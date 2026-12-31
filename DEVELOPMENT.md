@@ -140,3 +140,16 @@ $env:MARINE_LIVE_TESTS = "1"; python -B -m unittest discover -s tests -p test_ge
 $env:MARINE_LIVE_AGENT = "1"; python -B -m unittest discover -s tests -p test_sdk_contract.py -v; Remove-Item Env:MARINE_LIVE_AGENT
 python -B evaluate.py
 ```
+
+## 원점 재검토 보완 및 단건 실호출 결과 (2026-12-31)
+
+### 원점 재검토 보완 3건 (오프라인)
+- `agent.py`: `_read_team_ids()` 추가 및 `_validate_plan`에서 `constraints`의 미등록 구역·팀 이름(예: `A구역`, `제1팀`) 무음 통과 차단.
+- `agent.py`: `_marine_meta`에 `weather`를 보존하고 후속 턴 `_Incident.__init__`에서 `_validate_result("get_weather", ...)` 검증 후 복원해 다중 턴에서도 강풍 검증 유지.
+- `app.py`: `stop_work` 수동 `관련 안전 지침 조회` 질의에 직전 사용자 현장 메시지를 함께 포함하고, 후속 입력이 비어 있을 때 경고가 사라지지 않도록 `if followup.strip(): st.rerun()` 처리.
+- 회귀 테스트 추가: `tests/test_constraints.py` +1건, `tests/test_history.py` +1건 → 전체 **106건 실행, OK (`skipped=3`, `expected failures=0`)**, `evaluate.py 계산` 10/10, `data/plan.csv` 해시 불변.
+
+### 단건 실호출 검증 (각 1회, 재시도 차단)
+- **Gemini 1회** (`gemini-3.5-flash-lite`, `HttpRetryOptions(attempts=1)`): HTTP 성공, `agent.DECLARATIONS` 5개 스키마 서버 수락 확인, `find_team(equipment="절단기", day="금")` 호출 및 `_validate_args` `VALID` (`id` 포함).
+- **기상청 KMA 1회**: 현재 로컬 `.env`(`KMA_NX`/`KMA_NY` 공란)에서는 HTTP 0회·`ok=False` 확인. 광안리 공식 격자(`nx=99, ny=75`)를 메모리 환경변수에만 주입해 1회 호출 시 `HTTP 200`, `resultCode='00'`, `item_count=1052`, `{'ok': True, 'day': '금', 'wind_ms': 12.4, 'rain_prob': 0}` 반환(`2027-01-01` 금요일 예보 최대 풍속 12.4m/s로 `WIND_STOP_MS=10.0` 초과).
+- 미검증 잔여: `evaluate.py` 12건 실호출 평가, `rag.py` 임베딩 실호출, `safety.ask_gemini` 실호출, `app.py` 브라우저 수동 E2E.
