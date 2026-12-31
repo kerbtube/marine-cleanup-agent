@@ -1,7 +1,5 @@
-fastapi
-uvicorn
-pydantic>=2
 streamlit
-folium
-streamlit-folium
-requests
+python-dotenv
+google-genai
+langgraph
+pandas

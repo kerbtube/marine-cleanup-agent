@@ -10,7 +10,6 @@ __pycache__/
 venv/
 
 # 데이터
-data/
 chroma_db/
 *.sqlite
 *.db
@@ -21,3 +20,7 @@ chroma_db/
 
 # 로그
 *.log
+
+# Local RAG cache and evaluation runs
+/embeddings.json
+/results*.csv
