@@ -228,6 +228,36 @@ class ConstraintTests(unittest.TestCase):
         self.assertTrue(any("A구역" in p for p in problems), problems)
         self.assertTrue(any("C구역" in p for p in problems), problems)
 
+    def test_worker_count_cannot_inflate_beyond_team_baseline(self):
+        inflated = agent._parse_constraints({
+            "workers": [{"team": "2팀", "count": 5, "days": ["금"]}]
+        })
+        problems, _ = agent._validate_plan(self.base, inflated, self.handlers, {}, self.base)
+        self.assertTrue(any("기준 인원" in p for p in problems), problems)
+
+    def test_whitespace_in_plan_fields_is_normalized(self):
+        spaced = [{"zone": " A ", "team": " 1팀 ", "day": " 목 ", "part": " 종일 "}] + deepcopy(self.base[1:])
+        result, _ = _run(_final("proposal", "공백 포함", spaced, constraints={}))
+        self.assertEqual(result["status"], "proposal")
+        self.assertEqual(result["new_plan"][0]["zone"], "A")
+        self.assertEqual(result["new_plan"][0]["team"], "1팀")
+        self.assertEqual(result["new_plan"][0]["day"], "목")
+
+    def test_distinct_failed_proposals_stop_at_max_final_retries(self):
+        bad1 = _with_zone(self.base, "A", team="3팀")
+        bad2 = _with_zone(self.base, "B", day="수")
+        bad3 = _with_zone(self.base, "A", part="오전")
+        bad4 = _with_zone(self.base, "C", team="2팀")
+        result, model = _run(
+            _final("proposal", "1차", bad1, {}),
+            _final("proposal", "2차", bad2, {}),
+            _final("proposal", "3차", bad3, {}),
+            _final("proposal", "4차", bad4, {}),
+        )
+        self.assertEqual(result["status"], "handover")
+        self.assertEqual(model.generate_content.call_count, agent.MAX_FINAL_RETRIES)
+        self.assertIn("확정하지 못해", result["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

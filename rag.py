@@ -131,16 +131,24 @@ def embed_chunks(chunks):
     """문서 조각의 임베딩을 돌려줍니다. 새로 생긴 조각만 제미나이에 보냅니다."""
     try:
         cache = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(cache, dict):
+            cache = {}
     except (OSError, ValueError):
         cache = {}
     texts = [f"title: {c['source']} {c['article']} | text: {c['text']}" for c in chunks]
     keys = [hashlib.sha256(f"{EMBED_MODEL}/{EMBED_SIZE}/{t}".encode()).hexdigest() for t in texts]
 
-    new = {k: t for k, t in zip(keys, texts) if k not in cache}
+    new = {
+        k: t for k, t in zip(keys, texts)
+        if not isinstance(cache.get(k), list) or not cache[k]
+    }
     if new:
         cache.update(zip(new, embed(list(new.values()))))
         cache = {k: cache[k] for k in keys}  # 지운 문서의 임베딩은 버림
-        CACHE_FILE.write_text(json.dumps(cache), encoding="utf-8")
+        try:
+            CACHE_FILE.write_text(json.dumps(cache), encoding="utf-8")
+        except OSError as e:
+            print(f"[rag] 임베딩 캐시 저장 생략: {e}")
     return [cache[k] for k in keys]
 
 

@@ -84,3 +84,10 @@ class ReviewUI(unittest.TestCase):
         self.click("승인")
         self.assertTrue(any("X" in err.value for err in self.at.error))
         self.assertFalse(self.can_approve())
+
+    def test_cancel_revision_restores_approval_button(self):
+        self.submit(self.changed())
+        self.click("수정 요청")
+        self.assertFalse(self.can_approve())
+        self.click("수정 요청 취소")
+        self.assertTrue(self.can_approve())

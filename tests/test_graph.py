@@ -259,6 +259,43 @@ class GraphTests(unittest.TestCase):
         tools["find_team"].assert_not_called()
         self.assertIn("error", selected(result)[0]["output"])
 
+    def test_korean_brackets_around_json_accepted_and_array_rejected(self):
+        obj = json.dumps({"status": "need_info", "message": "요일?"}, ensure_ascii=False)
+        for text in (
+            f"[검토 요약] {obj} [안내]",
+            f"[A구역]\n```json\n{obj}\n```\n[끝]",
+        ):
+            with self.subTest(text=text):
+                result, *_ = exercise(response(types.Part(text=text)))
+                self.assertEqual(result["status"], "need_info")
+        arr_result, *_ = exercise(response(types.Part(text=f"[{obj}]")))
+        self.assertEqual(arr_result["status"], "handover")
+
+    def test_final_only_omits_tools_instead_of_empty_list(self):
+        first = [call("search_guideline", {"question": f"q{i}"}, f"id-{i}") for i in range(8)]
+        result, model, _, _ = exercise(response(*first), final("handover", "완료"))
+        self.assertEqual(result["status"], "handover")
+        self.assertIsNone(model.generate_content.call_args_list[1].kwargs["config"].tools)
+
+    def test_redact_skips_short_env_and_masks_url_decoded_kma_key(self):
+        with patch.dict(os.environ, {
+            "GEMINI_API_KEY": " ",
+            "GOOGLE_API_KEY": "1",
+            "KMA_API_KEY": "abcd%2Befgh%3D",
+        }):
+            cleaned = agent._redact(("1팀 안내", "abcd+efgh= 노출", "abcd%2Befgh%3D 노출"))
+        self.assertEqual(cleaned[0], "1팀 안내")
+        self.assertNotIn("abcd+efgh=", cleaned[1])
+        self.assertNotIn("abcd%2Befgh%3D", cleaned[2])
+
+    def test_empty_candidate_parts_reports_no_model_response(self):
+        empty_resp = types.GenerateContentResponse(candidates=[
+            types.Candidate(content=types.Content(role="model", parts=[]))
+        ])
+        result, *_ = exercise(empty_resp)
+        self.assertEqual(result["status"], "handover")
+        self.assertIn("모델 응답을 확보하지 못해", result["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

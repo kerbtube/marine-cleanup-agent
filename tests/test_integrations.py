@@ -142,6 +142,19 @@ class IntegrationTests(unittest.TestCase):
             urlopen.assert_not_called()
         self.assertEqual(res, {"ok": False, "day": "목", "wind_ms": None, "rain_prob": None})
 
+    def test_rag_corrupt_cache_recomputes_safely(self):
+        import tempfile
+        chunk = rag.load_chunks()[0]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_file = Path(tmpdir) / "embeddings.json"
+            for bad_json in ("null", "[]"):
+                cache_file.write_text(bad_json, encoding="utf-8")
+                with patch.object(rag, "CACHE_FILE", cache_file), \
+                        patch.object(rag, "embed", return_value=[[0.1, 0.2]]) as mock_embed:
+                    vecs = rag.embed_chunks([chunk])
+                mock_embed.assert_called_once()
+                self.assertEqual(vecs, [[0.1, 0.2]])
+
 
 if __name__ == "__main__":
     unittest.main()

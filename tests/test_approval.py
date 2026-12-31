@@ -155,6 +155,24 @@ class ApprovalStorageTests(unittest.TestCase):
         self.assertEqual(_sha256(self.tmp_plan), before)
         self.assertEqual(list(self.tmpdir.glob("*.tmp")), [])
 
+    def test_atomic_replace_retries_transient_permission_error(self):
+        import os
+        self._propose()
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise PermissionError("temporary lock")
+            return real_replace(src, dst)
+
+        with patch.object(agent.os, "replace", side_effect=flaky), \
+                patch.object(agent.time, "sleep"):
+            res = agent.apply_plan(self.swapped)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(calls["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

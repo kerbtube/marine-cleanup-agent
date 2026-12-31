@@ -198,3 +198,17 @@ python -B evaluate.py
   3. **`apply_plan(new_plan)` 초기 생성 분기 추가**: `entry["base"] is None`(초기 생성 제안)일 때 현재 `PLAN_PATH` 상태가 `"empty"`이면 통과시킨다. 그사이 이미 유효한 계획이 생성되었으면(`"ready"`) `"제안 이후 초기 계획이 이미 생성되었습니다"`로 거부하고, `"corrupt"`이면 `"현재 plan.csv 형식이 손상되어 저장을 중단했습니다"`로 거부한다. 이후 `_validate_plan(..., current_plan=None)` 재검증과 `PLAN_PATH.parent.mkdir(parents=True, exist_ok=True)` 뒤 기존 `NamedTemporaryFile` + `fsync` + `os.replace` 원자적 교체를 그대로 사용한다.
 - 선택적 `app.py` 보완(약 10줄): 현재 계획이 없을 때만 안내 제목을 `"초기 수거 계획 수립"` / `"초기 계획 제안"`으로 분기하고 초기 계획 예시 1건을 추가한다.
 - 검증 항목: 미존재 `plan.csv` 최초 생성 저장, 헤더만 있는 빈 `plan.csv` 최초 생성 저장, 동시 생성 stale 거부, 손상 `plan.csv` 덮어쓰기 거부, **초기 계획 저장 직후 현장 문제 메시지 입력 → 수정 계획 검증·승인 저장 2단계 연속 순환** 오프라인 테스트.
+
+## 추가 원점 재검토 보완 9건 (2026-12-31)
+
+1. **`agent.py` `chatbot`**: `final_only` 시 `tools=[]` 대신 `tools=None`으로 전달해 HTTP 요청 JSON에 빈 `"tools": []`가 직렬화되지 않도록 수정.
+2. **`agent.py` `_parse_answer`**: 한국어 설명문 대괄호(`[검토 요약]`, `[안내]`)를 허용하되 실제 최상위 JSON 배열(`[{...}]`)과 복수 JSON 객체는 계속 거부.
+3. **`agent.py` `_validate_plan` / `_read_team_workers`**: `constraints.workers`의 인원이 `data/teams.csv` 기준 인원을 초과해 처리 용량이 부풀려지는 문제 차단.
+4. **`agent.py` `_redact`**: 길이 4 미만 환경변수(공백, 단문자)로 본문이 훼손되지 않도록 제외하고, URL 인코딩/디코딩된 `KMA_API_KEY` 형태 및 `tuple` 컨테이너까지 마스킹.
+5. **`agent.py` `_plan_shape` / `_strip_plan`**: 계획 4개 키 문자열 앞뒤 공백을 제거·정규화해 `agent.py`와 `app.py`의 `valid_plan` 불일치 방지.
+6. **`agent.py` `MAX_FINAL_RETRIES = 3`**: 서로 다른 잘못된 `proposal`을 반복 제출할 때도 최대 3회 제안 후 `handover`로 중단해 과다 호출 방지.
+7. **`agent.py` `chatbot` / `_atomic_replace`**: `candidates[0].content.parts`가 빈 응답일 때 모델 미응답 `handover`로 구분하고, Windows `os.replace` 일시적 `PermissionError`만 최대 3회(50ms 간격) 재시도.
+8. **`app.py`**: `"수정 요청"` 오클릭 시 재호출 없이 원래 검토 화면으로 복귀하는 `"수정 요청 취소"` 버튼 추가.
+9. **`rag.py` `embed_chunks`**: 손상된 `embeddings.json` 캐시(`null`, `[]`, 빈 리스트 항목)를 자동 재계산하고 읽기 전용·잠금 환경의 캐시 쓰기 `OSError`에서 검색을 보호.
+
+- 회귀 검증: `evaluate.py 계산` **10/10 통과**, `langgraph` 단일 환경 오프라인 회귀 **116건 실행, OK (`skipped=3`, `expected failures=0`)**, `data/plan.csv` 해시 불변.

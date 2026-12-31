@@ -19,6 +19,7 @@ import uuid
 from copy import deepcopy
 from pathlib import Path
 from typing import TypedDict
+from urllib.parse import quote, unquote
 
 from dotenv import load_dotenv
 # 화면 연결과 위험 단어 검사는 모델 패키지가 없어도 가능하다.
@@ -39,6 +40,7 @@ PLAN_PATH = HERE / "data" / "plan.csv"
 WIND_STOP_MS = 10.0  # docs/02 팀 가정값. 예보 최대 풍속에 보수적으로 적용한다.
 # 팀 공용 약속. 모델 호출 횟수는 따로 제한하지 않고, 재귀 한도는 그래프 여유값으로만 둔다.
 TOOL_BUDGET = 8
+MAX_FINAL_RETRIES = 3
 CHECK_FAILED = "위험 여부를 확인하지 못해 안전을 위해 멈춤"
 HISTORY_KEY = "_marine_meta"
 PROPOSAL_TTL_SECONDS = 30 * 60
@@ -77,15 +79,25 @@ def _json(value):
 
 
 def _redact(value):
-    """문자열에서 환경변수에 등록된 API 키와 일치하는 부분을 가린다."""
+    """문자열에서 환경변수에 등록된 API 키와 일치하는 부분을 가린다.
+
+    길이 4 미만 값(공백, 한 글자 숫자 등)은 본문 훼손을 막기 위해 제외하며,
+    URL 인코딩·디코딩된 KMA_API_KEY 형태도 함께 치환한다.
+    """
     if isinstance(value, str):
         for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "google_api_key", "KMA_API_KEY"):
-            secret = os.getenv(key)
-            if secret:
-                value = value.replace(secret, "[REDACTED]")
+            raw = (os.getenv(key) or "").strip()
+            if not raw:
+                continue
+            candidates = (raw, unquote(raw), quote(raw, safe=""))
+            for secret in dict.fromkeys(candidates):
+                if len(secret) >= 4:
+                    value = value.replace(secret, "[REDACTED]")
         return value
     if isinstance(value, list):
         return [_redact(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_redact(v) for v in value)
     if isinstance(value, dict):
         return {_redact(str(k)): _redact(v) for k, v in value.items()}
     return value
@@ -102,9 +114,14 @@ def _number(value):
 def _plan_shape(plan):
     return isinstance(plan, list) and all(
         isinstance(row, dict) and all(_string(row.get(k)) for k in PLAN_KEYS)
-        and row["day"] in DAYS and row["part"] in PARTS
+        and row["day"].strip() in DAYS and row["part"].strip() in PARTS
         for row in plan
     )
+
+
+def _strip_plan(plan):
+    """행 순서를 유지한 채 계획 4개 키 문자열의 앞뒤 공백을 제거한다."""
+    return [{k: row[k].strip() for k in PLAN_KEYS} for row in plan]
 
 
 def _fingerprint(plan):
@@ -113,13 +130,13 @@ def _fingerprint(plan):
     입력: plan은 zone, team, day, part 키를 가진 딕셔너리 목록이다.
     반환: app.same_plan과 같은 의미의 정렬된 JSON 문자열.
     """
-    return _json(sorted([row[k] for k in PLAN_KEYS] for row in plan))
+    return _json(sorted([row[k].strip() for k in PLAN_KEYS] for row in plan))
 
 
 def _normal_plan(plan):
-    """계획의 각 행에서 공용 4키만 남기고 구역 순으로 정렬한 새 목록을 반환한다."""
+    """계획의 각 행에서 공용 4키만 남기고 공백 제거 후 구역 순으로 정렬한다."""
     return sorted(
-        ({k: row[k] for k in PLAN_KEYS} for row in plan),
+        _strip_plan(plan),
         key=lambda row: row["zone"],
     )
 
@@ -230,14 +247,21 @@ def _validate_plan(plan, constraints, handlers, weather, current_plan):
     if not _plan_shape(plan) or not plan or any(set(row) != set(PLAN_KEYS) for row in plan):
         return ["계획은 zone, team, day, part 4개 키만 가진 비어 있지 않은 행 목록이어야 합니다."], warnings
 
+    plan = _strip_plan(plan)
     known_zones = _read_zone_ids() or {row["zone"] for row in plan}
-    known_teams = _read_team_ids()
+    team_workers = _read_team_workers()
+    known_teams = set(team_workers) if team_workers is not None else None
 
     workers_map = {}
     for item in constraints["workers"]:
         team, count, days = item["team"], item["count"], item["days"]
         if known_teams is not None and team not in known_teams:
             problems.append(f"등록되지 않은 팀 조건입니다: {team}")
+            continue
+        if team_workers is not None and count > team_workers[team]:
+            problems.append(
+                f"{team} 인원 조건({count}명)이 등록된 기준 인원({team_workers[team]}명)을 초과할 수 없습니다."
+            )
             continue
         if any(row["team"] == team and row["day"] in days for row in plan):
             workers_map[team] = min(workers_map[team], count) if team in workers_map else count
@@ -667,16 +691,29 @@ def _parse_answer(text):
     text = text.strip()
     if text.count('```') == 2:
         before, body, after = text.split('```')
-        if any(c in before + after for c in "{}[]"):
+        if any(c in before + after for c in "{}"):
             raise ValueError
         body = body.strip()
-        return json.loads(body[4:].strip() if body[:4].lower() == "json" else body)
+        parsed = json.loads(body[4:].strip() if body[:4].lower() == "json" else body)
+        if not isinstance(parsed, dict):
+            raise ValueError
+        return parsed
     if '```' in text:
         raise ValueError
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            is_array = isinstance(json.loads(text), list)
+        except ValueError:
+            is_array = False
+        if is_array:
+            raise ValueError
     left, right = text.find("{"), text.rfind("}")
-    if left < 0 or right < left or any(c in text[:left] + text[right+1:] for c in "[]"):
+    if left < 0 or right < left:
         raise ValueError
-    return json.loads(text[left:right+1])
+    parsed = json.loads(text[left:right+1])
+    if not isinstance(parsed, dict):
+        raise ValueError
+    return parsed
 
 
 def _decision(content, incident, handlers, current_plan):
@@ -687,7 +724,7 @@ def _decision(content, incident, handlers, current_plan):
     반환: ("end", None)이면 종료, ("model", feedback_json)이면 모델에 수정 재시도를 요청한다.
     부작용: final_check 도구 기록, incident 상태·실패 후보 집합을 갱신한다.
     """
-    text = "".join(p.text or "" for p in content.parts or [] if not p.thought)
+    text = "".join(p.text or "" for p in content.parts or [] if not getattr(p, "thought", False))
     try:
         answer = _parse_answer(text)
         if not isinstance(answer, dict) or not _string(answer.get("message")):
@@ -741,6 +778,13 @@ def _decision(content, incident, handlers, current_plan):
                 {"new_plan": plan, "constraints": raw_constraints},
                 {"ok": False, "problems": problems},
             )
+            if len(incident.failed) >= MAX_FINAL_RETRIES:
+                incident.finish(
+                    "handover",
+                    "검증을 통과하는 수정안을 확정하지 못해 담당자에게 넘깁니다.\n"
+                    + "\n".join(f"- {p}" for p in problems),
+                )
+                return "end", None
             feedback = _json({
                 "final_check": "failed",
                 "problems": problems,
@@ -804,13 +848,13 @@ def _run_graph(message, incident, model, model_name, handlers):
         config = types.GenerateContentConfig(
             system_instruction=instruction,
             response_mime_type="application/json" if final_only else None,
-            tools=[] if final_only else [types.Tool(function_declarations=DECLARATIONS)],
+            tools=None if final_only else [types.Tool(function_declarations=DECLARATIONS)],
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
         response = model.generate_content(
             model=model_name, contents=list(state["contents"]), config=config)
         candidates = response.candidates or []
-        if not candidates or not candidates[0].content:
+        if not candidates or not candidates[0].content or not candidates[0].content.parts:
             incident.finish("handover", "모델 응답을 확보하지 못해 담당자에게 넘깁니다.")
             return {"route": "end"}
         content = candidates[0].content
@@ -1033,17 +1077,45 @@ def _read_zone_ids():
     return set(zones)
 
 
-def _read_team_ids():
-    """data/teams.csv에 정의된 팀 이름 집합을 읽는다. 실패 시 None을 반환한다."""
+def _read_team_workers():
+    """data/teams.csv에서 팀별 기준 정수 인원 맵을 읽는다. 실패 시 None을 반환한다."""
     try:
         with (HERE / "data" / "teams.csv").open(encoding="utf-8-sig", newline="") as file:
             rows = list(csv.DictReader(file))
     except (OSError, UnicodeError, csv.Error):
         return None
-    teams = [row.get("team", "").strip() for row in rows]
-    if not teams or any(not t for t in teams) or len(teams) != len(set(teams)):
-        return None
-    return set(teams)
+    mapping = {}
+    for row in rows:
+        team = (row.get("team") or "").strip()
+        raw_workers = (row.get("workers") or "").strip()
+        if not team or team in mapping:
+            return None
+        try:
+            count = float(raw_workers)
+        except ValueError:
+            return None
+        if not math.isfinite(count) or not count.is_integer() or count <= 0:
+            return None
+        mapping[team] = int(count)
+    return mapping or None
+
+
+def _read_team_ids():
+    """data/teams.csv에 정의된 팀 이름 집합을 읽는다. 실패 시 None을 반환한다."""
+    mapping = _read_team_workers()
+    return set(mapping) if mapping is not None else None
+
+
+def _atomic_replace(src, dst, *, retries=3, delay=0.05):
+    """Windows 일시적 파일 잠금(PermissionError)에 한해 짧게 재시도하며 교체한다."""
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay)
 
 
 def apply_plan(new_plan):
@@ -1060,6 +1132,7 @@ def apply_plan(new_plan):
         if (not _plan_shape(new_plan) or not new_plan
                 or any(set(row) != set(PLAN_KEYS) for row in new_plan)):
             return {"ok": False, "message": "계획 형식이 올바르지 않습니다."}
+        new_plan = _strip_plan(new_plan)
         zone_ids = _read_zone_ids()
         if zone_ids is None:
             return {"ok": False, "message": "구역 데이터(zones.csv)를 확인할 수 없습니다."}
@@ -1116,7 +1189,7 @@ def apply_plan(new_plan):
                 writer.writerows(normal)
                 tmp.flush()
                 os.fsync(tmp.fileno())
-            os.replace(tmp_path, PLAN_PATH)
+            _atomic_replace(tmp_path, PLAN_PATH)
         except Exception as error:
             if tmp_path is not None and tmp_path.exists():
                 try:

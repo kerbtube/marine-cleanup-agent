@@ -389,6 +389,9 @@ def main():
                     submit(followup)
                     if followup.strip():
                         st.rerun()
+            if state.revision and st.button("수정 요청 취소", use_container_width=True):
+                state.revision = False
+                st.rerun()
 
 
 if __name__ == "__main__":
