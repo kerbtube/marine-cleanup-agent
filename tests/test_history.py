@@ -3,8 +3,10 @@ from copy import deepcopy
 import csv
 import json
 from pathlib import Path
+import shutil
+import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from google.genai import types
 import agent
@@ -161,6 +163,47 @@ class HistoryStateTests(unittest.TestCase):
         res, model = _run("추가", history, _final("handover", "인계"))
         self.assertEqual(res["status"], "handover")
         model.generate_content.assert_not_called()
+
+    def test_streamlit_session_isolates_approval(self):
+        tmpdir = Path(tempfile.mkdtemp(prefix="marine_session_"))
+        tmp_plan = tmpdir / "plan.csv"
+        shutil.copy2(ROOT / "data" / "plan.csv", tmp_plan)
+        try:
+            plan_a = _with_zone(self.base, "A", day="목")
+            with patch.object(agent, "PLAN_PATH", tmp_plan):
+                with patch("agent._current_session_id", return_value="session-a"):
+                    res = _run("A 목요일", [], _final("proposal", "A 목요일", plan_a, {}))[0]
+                    self.assertEqual(res["status"], "proposal")
+                with patch("agent._current_session_id", return_value="session-b"):
+                    blocked = agent.apply_plan(plan_a)
+                    self.assertFalse(blocked["ok"])
+                with patch("agent._current_session_id", return_value="session-a"):
+                    ok = agent.apply_plan(plan_a)
+                    self.assertTrue(ok["ok"], ok)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_new_request_in_same_session_invalidates_only_that_session(self):
+        plan_a = _with_zone(self.base, "A", day="목")
+        plan_b = _with_zone(self.base, "B", day="목")
+        key_a = agent._proposal_key(agent._fingerprint(plan_a), "session-a")
+        key_b = agent._proposal_key(agent._fingerprint(plan_b), "session-b")
+
+        with patch("agent._current_session_id", return_value="session-a"):
+            _run("사건A", [], _final("proposal", "A 목요일", plan_a, {}))
+        with patch("agent._current_session_id", return_value="session-b"):
+            _run("사건B", [], _final("proposal", "B 목요일", plan_b, {}))
+        self.assertIn(key_a, agent._PROPOSALS)
+        self.assertIn(key_b, agent._PROPOSALS)
+
+        with patch("agent._current_session_id", return_value="session-a"):
+            res = _run(
+                "이상한 통에서 냄새가 심해요", [],
+                safety={"danger": True, "reason": "정체를 모르는 용기"},
+            )[0]
+            self.assertEqual(res["status"], "stop_work")
+        self.assertNotIn(key_a, agent._PROPOSALS)
+        self.assertIn(key_b, agent._PROPOSALS)
 
 
 if __name__ == "__main__":

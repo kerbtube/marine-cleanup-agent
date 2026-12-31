@@ -12,10 +12,10 @@
 | V0.4 | YARU examples/stategraph_agent.py의 도구 ID 추적, 실행 결과 기록, 분기 재사용. 모델 응답과 함수 결과를 짝지어 재판단 | test_graph.py 17건, test_sdk_contract.py 5건. 여러 도구 선택, 오류 후 인자 교정, 중복 ID, 한 응답에 남은 횟수 이상의 호출, 8번째 결과 전달, SDK HTTP 직렬화, 읽기 전용 계약 | 오프라인 22건 통과. 실 API·UI 통합 미검증 |
 | V0.5 | 입력에서 추출한 구역·요일별 조건을 보존. check_plan 기본 검사 후 장비, 마감, 결원, 가용성 검사. 실패 이유를 모델로 반환 | test_constraints.py 12건. E01 정오, 금요일 결원이 목요일에 미치는 영향, 절단기 미보유, 잘못된 계획 재제출, 변경 없음 유지 | 오프라인 12건 통과(회귀 74건, skip 8, expectedFailure 5) |
 | V0.6 | 실제 safety·rag·weather 연결. 위험 즉시 반환, 근거 원문과 실제 로그만 표시. 예보 풍속과 순간풍속, 강수확률과 강수량 구분 | test_integrations.py 7건. E04 검색 장애/미일치 구분, 원문 보존, CHECK_FAILED 접두 구분, 예보 누락 경고 | 오프라인 7건 통과, E04 expectedFailure 해제(회귀 81건, skip 8, expectedFailure 4) |
-| V0.7 | history로 사건별 제약과 선택 도구 횟수 복원. 보충 답변도 위험 확인. Streamlit 세션마다 승인 대상 분리 | test_history.py 6건. 후속 위험 신호, 조건 이어받기, 재시도 시 횟수 유지, 새 사건 초기화, 후보 무효화 | 오프라인 6건 통과(회귀 87건, skip 8, expectedFailure 4) |
+| V0.7 | history로 사건별 제약과 선택 도구 횟수 복원. 보충 답변도 위험 확인. Streamlit 세션마다 승인 대상 분리 | test_history.py 8건. 후속 위험 신호, 조건 이어받기, 재시도 시 횟수 유지, 새 사건 초기화, 후보 무효화, Streamlit 세션 격리 | 오프라인 8건 통과 |
 | V0.8 | 제안 당시 원본과 최신 CSV·조건 비교 후 승인된 경우에만 잠금 안에서 임시 파일을 교체. 변경 없음, 반려, 만료 시 쓰기 금지 | test_review_ui.py 7건 및 test_approval.py 8건. E05, 수정 중 승인 금지, 이전 요청 무효화, 저장 실패·이중 승인·데이터 변경은 임시 폴더에서 검사 | UI 7건·저장 8건 통과, UI expectedFailure 3건 해제(회귀 98건, skip 3, expectedFailure 4) |
 | V0.9 | 수아님과 E01~05 기준 합의 후 12개 현장 사례 및 별도 예외 입력 실행. 실제 호출과 모의 결과 분리 | test_evaluation_gaps.py 10건, test_scenarios_offline.py 4건(12시나리오+음성 3건), evaluate.py 계산 10/10 | 오프라인 회귀 102건 통과(skip 3 live, expectedFailure 0). 실 Gemini 평가 대기 |
-| V1.0 | 새 환경에서 설치→시연→저장→재시작 검증. 변경사항 동결 후 시연 영상·발표자료·한계 정리 | 전체 회귀 검사, 세 장면 독립 실행. 위험 누락·미승인 저장은 0건 목표. 미검증, 장애, 잔여 결함 공개 | 예정 |
+| V1.0 | 새 환경에서 설치→시연→저장→재시작 검증. 변경사항 동결 후 시연 영상·발표자료·한계 정리 | 전체 회귀 검사, Streamlit 헤드리스 스모크(`/ _stcore/health`), 단일 환경 통합, 문서 최신화 | V1.0-rc 완료 — 단일 환경 통합·스모크·오프라인 회귀 통과, 실 Gemini API 검증 대기 |
 
 ## 평가 문제에서 추출한 회귀 기준
 
@@ -112,3 +112,31 @@ finally { Remove-Item Env:MARINE_LIVE_TESTS }
 - `tests/test_evaluation_gaps.py`의 나머지 `@unittest.expectedFailure` 4건(E01, E02, E03, E05)을 제거해 전체 8건의 기존 `expectedFailure`를 모두 정상 회귀 테스트로 전환했다.
 - `tests/test_scenarios_offline.py` 추가: `test_cases.csv` 12건 전체를 스크립트 Mock 모델 응답 + 실제 그래프·`plan_tools`·검증기·`evaluate.run_case`로 통과시키고, 음성 사례 3건(2번 금 종일, 4번 결근 팀, 12번 감원 한도 초과)이 차단됨을 확인했다.
 - `evaluate.py 계산`: 10/10 통과. `langgraph` 환경 전체 회귀: 102건 실행, OK (skipped=3, expected failures=0). 실제 유료 Gemini 12건 평가는 별도 허가 후 실행 대기.
+
+## V1.0-rc 출시 후보 마무리 및 설계 충돌 기록 (2026-12-31)
+
+- `agent.py` 모듈 독스트링을 `V1.0 출시 후보(RC) — 실제 Gemini 연동 미검증`으로 최신화하고, Streamlit 다중 브라우저 세션 격리(`_current_session_id`, `_proposal_key`, `_discard_session`)를 추가했다.
+- `tests/test_history.py`에 세션 간 승인 차단 및 동일 세션 새 요청 시 기존 후보 무효화 테스트 2건을 추가했다.
+- `langgraph` 단일 환경에서 Streamlit 헤드리스 스모크(`/_stcore/health == "ok"`)를 확인하고 `README.md`·`DEVELOPMENT.md`를 최신화했다.
+
+### 설계 충돌 및 판단 기록
+
+1. **`E01~E05` 및 UI 승인 결함 3건 처리**: 기존 `expectedFailure` 8건은 역할 2·3 합의 대기 항목이었으나, V1.0 통합 완성 위임에 따라 공용 함수 시그니처를 변경하지 않고 `rag.py`·`evaluate.py`·`app.py`를 최소 수정해 모두 해결하고 데코레이터를 제거했다. 발표 전 역할 2·3 사후 확인을 권장한다.
+2. **요일별 결원 보수 규칙**: `plan_tools.check_plan(plan, workers=None)` 시그니처를 유지하기 위해 `workers.days` 중 해당 팀이 계획에 실제 배정된 요일이 하나라도 있을 때만 팀 전체 한도에 감원을 적용했다(금요일만 결원인 팀이 목요일에만 일하면 미적용).
+3. **기상 지표 한계**: 지침의 순간풍속 10m/s 기준은 `weather.py`가 제공하는 예보 최대 풍속(`wind_ms`)에 보수적으로 적용하고, 순간풍속·강수량과의 차이를 경고로 표시한다.
+4. **유료 API 미검증 유지**: 허가 없는 유료 API 호출을 피하기 위해 모든 자동 검증은 가짜 키(`offline-invalid-key`)로 수행했다. 실호출 검증은 별도 허가 후 아래 명령으로 실행한다.
+
+### 단일 환경 재실행 및 유료 실호출 명령
+
+```powershell
+conda activate langgraph
+python -B evaluate.py 계산
+$env:GEMINI_API_KEY='offline-invalid-key'; $env:KMA_API_KEY='offline-invalid-key'
+python -B -m unittest discover -s tests -v
+
+# 유료 실호출 검증 (별도 허가 후 실행)
+Remove-Item Env:GEMINI_API_KEY, Env:KMA_API_KEY -ErrorAction SilentlyContinue
+$env:MARINE_LIVE_TESTS = "1"; python -B -m unittest discover -s tests -p test_gemini.py -v; Remove-Item Env:MARINE_LIVE_TESTS
+$env:MARINE_LIVE_AGENT = "1"; python -B -m unittest discover -s tests -p test_sdk_contract.py -v; Remove-Item Env:MARINE_LIVE_AGENT
+python -B evaluate.py
+```

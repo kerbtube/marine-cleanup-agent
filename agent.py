@@ -1,9 +1,10 @@
-"""현장 메시지를 받아 해변 수거 계획을 검토한다 (V0.5).
+"""현장 메시지를 받아 해변 수거 계획을 검토하고 승인 저장한다 (V1.0 출시 후보(RC) — 실제 Gemini 연동 미검증).
 
-위험 여부를 먼저 확인한다. 위험 신호가 없으면
-Gemini가 필요한 도구를 고르고 그 결과를 바탕으로 답한다.
-수정안(proposal)은 Python 검증기로 독립 재검증한 뒤 통과한 경우에만 반환한다.
-승인 저장(apply_plan)은 V0.8에서 구현한다.
+새 입력마다 위험 여부(check_danger)를 먼저 확인하고, 안전하면 Gemini가
+예산(사건당 8회, 중복 차단) 안에서 읽기 전용 도구를 자율적으로 선택한다.
+수정안(proposal)은 Python 검증기(_validate_plan)로 독립 재검증하며 실패 시
+수정 피드백을 돌려준다. 승인 저장(apply_plan)은 검증 후보 레지스트리와
+Streamlit 세션 격리, 잠금, 재검증을 통과한 계획만 원자적으로 plan.csv에 저장한다.
 """
 from __future__ import annotations
 
@@ -324,6 +325,31 @@ def _describe_constraints(constraints):
     return "적용한 조건: " + ", ".join(parts)
 
 
+def _current_session_id():
+    """실행 중인 Streamlit 세션 ID를 반환한다. Streamlit 밖에서는 None이다."""
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        ctx = get_script_run_ctx(suppress_warning=True)
+    except Exception:
+        ctx = None
+    return getattr(ctx, "session_id", None) if ctx is not None else None
+
+
+def _proposal_key(fp, session_id):
+    """계획 지문과 선택적 Streamlit 세션 ID로 레지스트리 키를 만든다."""
+    return fp if session_id is None else f"{session_id}:{fp}"
+
+
+def _discard_session(session_id):
+    """지정 Streamlit 세션에 묶인 미승인 후보를 레지스트리에서 모두 제거한다."""
+    if session_id is None:
+        return
+    with _LOCK:
+        stale = [key for key, entry in _PROPOSALS.items() if entry.get("session") == session_id]
+        for key in stale:
+            _PROPOSALS.pop(key, None)
+
+
 def _discard_incident(incident_id):
     """지정 사건에 묶인 승인 후보를 레지스트리에서 모두 제거한다."""
     with _LOCK:
@@ -333,28 +359,35 @@ def _discard_incident(incident_id):
 
 
 def _register_proposal(incident, plan, base_plan):
-    """검증된 수정안을 사건 ID·기준 계획 지문과 함께 승인 레지스트리에 등록한다.
+    """검증된 수정안을 사건 ID·세션 ID·기준 계획 지문과 함께 승인 레지스트리에 등록한다.
 
-    같은 사건의 이전 후보는 먼저 제거하고 새 후보로 대체한다.
-    다른 사건의 후보는 유지된다.
+    같은 사건(또는 같은 Streamlit 세션)의 이전 후보는 먼저 제거하고 새 후보로 대체한다.
+    다른 사건 및 다른 세션의 후보는 유지된다.
     """
     fp = _fingerprint(plan)
     base_fp = (
         _fingerprint(base_plan)
         if _plan_shape(base_plan) and base_plan else None
     )
+    session_id = incident.session_id
     entry = {
         "incident": incident.incident_id,
+        "session": session_id,
         "base": base_fp,
         "constraints": deepcopy(incident.constraints),
         "weather": deepcopy(incident.weather),
         "created": time.time(),
     }
+    key = _proposal_key(fp, session_id)
     with _LOCK:
-        stale = [key for key, item in _PROPOSALS.items() if item["incident"] == incident.incident_id]
-        for key in stale:
-            _PROPOSALS.pop(key, None)
-        _PROPOSALS[fp] = entry
+        stale = [
+            k for k, item in _PROPOSALS.items()
+            if item["incident"] == incident.incident_id
+            or (session_id is not None and item.get("session") == session_id)
+        ]
+        for k in stale:
+            _PROPOSALS.pop(k, None)
+        _PROPOSALS[key] = entry
     incident.registered = True
 
 
@@ -535,6 +568,10 @@ class _Incident:
         self.signatures = set()
         self.count = 0
         self.incident_id = uuid.uuid4().hex
+        self.session_id = _current_session_id()
+        if self.session_id is not None and not history:
+            # 같은 Streamlit 세션에서 새 요청을 시작하면 이전 사건의 미승인 후보를 즉시 무효화한다.
+            _discard_session(self.session_id)
         self.constraints = None
         self.known_budget = not history
         if isinstance(history, list) and history and isinstance(history[-1], dict):
@@ -990,12 +1027,13 @@ def apply_plan(new_plan):
             return {"ok": False, "message": "계획의 구역이 zones.csv와 1:1로 일치하지 않습니다."}
 
         fp = _fingerprint(new_plan)
-        entry = _PROPOSALS.get(fp)
+        key = _proposal_key(fp, _current_session_id())
+        entry = _PROPOSALS.get(key)
         if entry is None:
             return {"ok": False, "message": "검증된 제안이 아니거나 이미 처리·무효화된 제안입니다."}
 
         if time.time() - entry["created"] > PROPOSAL_TTL_SECONDS:
-            _PROPOSALS.pop(fp, None)
+            _PROPOSALS.pop(key, None)
             return {"ok": False, "message": "제안이 만료되었습니다. 최신 계획 기준으로 다시 요청해 주세요."}
 
         current = _read_plan_rows()
@@ -1003,17 +1041,17 @@ def apply_plan(new_plan):
             return {"ok": False, "message": "현재 plan.csv를 읽을 수 없어 저장을 중단했습니다."}
         current_fp = _fingerprint(current)
         if entry["base"] is not None and current_fp != entry["base"]:
-            _PROPOSALS.pop(fp, None)
+            _PROPOSALS.pop(key, None)
             return {"ok": False, "message": "제안 이후 계획이 변경되었습니다. 다시 요청해 주세요."}
         if fp == current_fp:
-            _PROPOSALS.pop(fp, None)
+            _PROPOSALS.pop(key, None)
             return {"ok": False, "message": "기존 계획과 변경 사항이 없어 저장하지 않았습니다."}
 
         problems, _ = _validate_plan(
             new_plan, entry["constraints"], _default_tools(), entry["weather"], current
         )
         if problems:
-            _PROPOSALS.pop(fp, None)
+            _PROPOSALS.pop(key, None)
             return {
                 "ok": False,
                 "message": "승인 직전 재검증에 실패했습니다: " + "; ".join(problems),
