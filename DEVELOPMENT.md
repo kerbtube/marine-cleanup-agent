@@ -153,3 +153,48 @@ python -B evaluate.py
 - **Gemini 1회** (`gemini-3.5-flash-lite`, `HttpRetryOptions(attempts=1)`): HTTP 성공, `agent.DECLARATIONS` 5개 스키마 서버 수락 확인, `find_team(equipment="절단기", day="금")` 호출 및 `_validate_args` `VALID` (`id` 포함).
 - **기상청 KMA 1회**: 현재 로컬 `.env`(`KMA_NX`/`KMA_NY` 공란)에서는 HTTP 0회·`ok=False` 확인. 광안리 공식 격자(`nx=99, ny=75`)를 메모리 환경변수에만 주입해 1회 호출 시 `HTTP 200`, `resultCode='00'`, `item_count=1052`, `{'ok': True, 'day': '금', 'wind_ms': 12.4, 'rain_prob': 0}` 반환(`2027-01-01` 금요일 예보 최대 풍속 12.4m/s로 `WIND_STOP_MS=10.0` 초과).
 - 미검증 잔여: `evaluate.py` 12건 실호출 평가, `rag.py` 임베딩 실호출, `safety.ask_gemini` 실호출, `app.py` 브라우저 수동 E2E.
+
+## 팀 공유 현황 및 V1.0 ~ V1.4 최소 수정 확장 계획 (2026-12-31)
+
+### 현재 팀 공유 현황(실행 슬라이드 2장) vs 로컬 코드(`V1.0-rc2`) 대조
+
+- **슬라이드 1 (풀 수 있는 문제 — 1팀 2명 결원)**: 팀 환경에서는 V0.4.1 `agent.py` + `app.py` + 실제 Gemini/RAG/기상 조회가 동작 중이며, `"아직 없는 기능: 승인 버튼과 plan.csv 저장 (미검증 초안)"`으로 표시된 부분은 로컬 V0.5~V0.8(`_validate_plan` 통과 시 `proposal` 반환 + `apply_plan` 원자적 저장)에서 이미 구현 완료되었다.
+- **슬라이드 2 (위험 메시지 — C구역 주사기 발견)**: `safety.py` 키워드 즉시 차단으로 `stop_work`가 동작하지만 지침 검색을 생략해 `"확인된 근거 없음"`으로 표시된다. 전체 흐름도의 `"지침을 찾아 작업 중지 제안"` 및 원본 `evaluate.py` 위험 사례 채점과 일치시키기 위해 **V1.2**에서 최소 수정으로 보완한다.
+- **전체 흐름도 (`① 초기 계획 + ② 수정 계획` 순환)**: 현재는 사전 `data/plan.csv` 기반 수정 조율만 열려 있으므로 **V1.4**에서 초기 계획 생성·최초 저장까지 최소 수정으로 확장한다.
+- **팀 역할 경계 유지**: 역할 1(진호: `agent.py` 완성), 역할 2(수아: 발표자료·깃허브 정리), 역할 3(유진: `app.py` 실사용자 화면 보완·내부 도구 과정 생략), 역할 4(재민: 제출 서류 초안) 분담에 따라 **공용 함수 7개 시그니처·반환 6키·상태 4개는 변경하지 않고 `agent.py` 중심으로 최소 수정**한다.
+
+### V1.0 ~ V1.4 단계별 최소 수정 요약
+
+| 단계 | 목표 | 수정 파일 및 예상 규모 | 테스트·통과 기준 |
+|---|---|---|---|
+| **V1.0** | 팀 저장소 병합 및 실연동 동결 | `agent.py` 납품 + `.env`(`KMA_NX=99, KMA_NY=75`), 유진님 `app.py`와 4대 승인 안전 계약 연동 | 오프라인 106건 통과 + `rag.py 기준` 점검 + `evaluate.py` 12건 실호출 확인 |
+| **V1.2** | 위험 중단(`stop_work`) 시 안전 지침 자동 첨부 | `agent.py` 1개 파일 (`_run_agent` 약 15줄, 타 팀원 파일 수정 **0줄**) | 실제 위험 시 계획 LLM 미호출 + `search_guideline` 1회 best-effort 근거 첨부; `CHECK_FAILED` 및 RAG 오류 시에도 즉시 `stop_work` 유지 |
+| **V1.4** | `① 초기 계획 생성 + ② 현장 재조율` 통합 순환 | `agent.py` 약 25줄 (`_read_plan_state`, `SYSTEM_PROMPT`, `apply_plan`) + `app.py` 선택 문구 약 10줄 (무수정 `app.py`와도 동작) | `plan.csv` 미존재/0행에서 초기 계획 제안·원자적 최초 저장 → 현장 문제 수정 제안·저장 연속 통과; 손상 CSV는 덮어쓰기 거부 |
+
+### 단계별 최소 수정 구현 명세
+
+#### 1) V1.0 — 팀 병합 및 `app.py` 최소 연동 계약
+- 유진님의 새 `app.py`가 내부 도구 과정(`tool_log`) 화면 표시를 생략하더라도, `agent.py`는 `evaluate.py` 채점 호환을 위해 `tool_log`를 포함한 공용 6키를 그대로 반환한다(발표 시연 대비용 기본 닫힘 토글 권장).
+- `app.py` 필수 연동 4조건:
+  1. `result["history"]`를 변형 없이 다음 `run_agent(message, history)`에 전달한다(`_marine_meta` 보존).
+  2. 기존 계획과 수정안이 같으면(`same_plan(current, new_plan)`) `"승인"` 버튼을 숨긴다.
+  3. `"수정 요청"` 입력 중이거나 새 요청이 실패한 직후에는 이전 제안의 `"승인"` 버튼을 비활성화한다.
+  4. `apply_plan(new_plan)`이 `{"ok": False, "message": "..."}`를 반환할 때 `message`를 화면에 표시한다.
+
+#### 2) V1.2 — 위험 감지 시 안전 지침 best-effort 첨부 (`agent.py` 단독 수정)
+- 수정 위치: `agent.py` `_run_agent()` 내 `if danger["danger"]:` 분기(약 15줄).
+- 동작 규칙:
+  - `status="stop_work"`, `new_plan=[]`, 계획 LLM(`_run_graph`) 미호출 원칙은 절대 바꾸지 않는다.
+  - `danger["reason"].startswith(CHECK_FAILED)`(안전 판별 장애)일 때는 임베딩 API도 같은 원인으로 지연·실패할 수 있으므로 `search_guideline`을 호출하지 않고 즉시 반환한다.
+  - 실제 위험 감지일 때만 `(tools or _default_tools())["search_guideline"](message)`를 1회 `try/except`로 호출하고, `_validate_result("search_guideline", ...)`를 통과해 `found=True`이면 `incident.evidence`와 `incident.record("search_guideline", ...)`에 기록한다.
+  - 지침 검색에서 예외가 나거나 `found=False`여도 즉시 `stop_work`를 그대로 반환하며, 선택 도구 8회 예산과 무관하게 종료한다.
+- 테스트 전환: `tests/test_graph.py`의 `test_safety_stops_before_model_and_lookup`을 ① `CHECK_FAILED` 시 모델·지침 모두 미호출, ② 실제 위험 시 모델 미호출 + 지침 1회 best-effort 첨부(및 지침 예외 시에도 `stop_work` 보장)로 분리한다.
+
+#### 3) V1.4 — `① 초기 계획 생성` 최소 수정 확장 (`agent.py` 중심)
+- 재사용 가능한 기존 구조: `_validate_plan()`과 `_register_proposal(..., base_fp=None)`은 이미 `current_plan is None`일 때도 `zones.csv`·`teams.csv` 기준으로 전 구역 배정·용량·마감·장비·풍속을 검증하고 후보를 등록할 수 있다. 현재 `app.py` 역시 `read_plan()`이 `None` 또는 `[]`이면 `changed=True`가 되어 코드 수정 없이 승인 버튼과 저장 후 표 갱신이 동작한다.
+- `agent.py` 수정 3곳(약 25줄):
+  1. **빈 계획 vs 손상 파일 구분 (`_read_plan_state`)**: `PLAN_PATH`가 미존재하거나 헤더(`zone,team,day,part`)만 있고 데이터 행이 0개이면 `"empty"`(`current_plan = None`)로 본다. 파일이 존재하지만 인코딩 오류·필수 열 누락·형식 불일치(`not _plan_shape(rows)`)이면 `"corrupt"`로 구분해 **손상된 원본 CSV를 초기 생성으로 오인해 덮어쓰지 않도록 차단(fail-closed)**한다.
+  2. **`SYSTEM_PROMPT` 1문장 추가**: `current_tables.plan`이 비어 있을 때(`null`)는 `zones`·`teams`와 요청된 마감·장비·기상 조건으로 전체 구역 초기 수거 계획을 세워 `check_plan` 확인 후 `proposal`로 제안하도록 안내한다. 변경 없음 비교는 `current_plan`이 유효한 기존 계획일 때만 수행한다.
+  3. **`apply_plan(new_plan)` 초기 생성 분기 추가**: `entry["base"] is None`(초기 생성 제안)일 때 현재 `PLAN_PATH` 상태가 `"empty"`이면 통과시킨다. 그사이 이미 유효한 계획이 생성되었으면(`"ready"`) `"제안 이후 초기 계획이 이미 생성되었습니다"`로 거부하고, `"corrupt"`이면 `"현재 plan.csv 형식이 손상되어 저장을 중단했습니다"`로 거부한다. 이후 `_validate_plan(..., current_plan=None)` 재검증과 `PLAN_PATH.parent.mkdir(parents=True, exist_ok=True)` 뒤 기존 `NamedTemporaryFile` + `fsync` + `os.replace` 원자적 교체를 그대로 사용한다.
+- 선택적 `app.py` 보완(약 10줄): 현재 계획이 없을 때만 안내 제목을 `"초기 수거 계획 수립"` / `"초기 계획 제안"`으로 분기하고 초기 계획 예시 1건을 추가한다.
+- 검증 항목: 미존재 `plan.csv` 최초 생성 저장, 헤더만 있는 빈 `plan.csv` 최초 생성 저장, 동시 생성 stale 거부, 손상 `plan.csv` 덮어쓰기 거부, **초기 계획 저장 직후 현장 문제 메시지 입력 → 수정 계획 검증·승인 저장 2단계 연속 순환** 오프라인 테스트.
