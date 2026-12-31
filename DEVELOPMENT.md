@@ -212,3 +212,40 @@ python -B evaluate.py
 9. **`rag.py` `embed_chunks`**: 손상된 `embeddings.json` 캐시(`null`, `[]`, 빈 리스트 항목)를 자동 재계산하고 읽기 전용·잠금 환경의 캐시 쓰기 `OSError`에서 검색을 보호.
 
 - 회귀 검증: `evaluate.py 계산` **10/10 통과**, `langgraph` 단일 환경 오프라인 회귀 **116건 실행, OK (`skipped=3`, `expected failures=0`)**, `data/plan.csv` 해시 불변.
+
+## v1.4.1 코드 스멜 정리 및 문체 원칙 반영 (2026-12-31, 커밋 `c9b5298`)
+
+- **수정 범위**: `agent.py` 단독 수정(타 파일 및 `data/plan.csv` 변경 없음). 공용 함수 7개 시그니처, `run_agent` 반환 6키, 상태 4종, 테스트가 참조·패치하는 내부 심볼 및 검증 문구를 그대로 유지했다.
+- **코드 스멜 정리**:
+  - `execute_tools` 깊은 중첩을 `_response_part`, `_record_tool_call`, `_invoke_tool_handler`, `_is_duplicate_call`, `_execute_single_call`, `_chatbot_step`, `_execute_tools_step`으로 평탄화.
+  - 긴 함수를 단일 책임 헬퍼로 분리(`_parse_constraints`, `_validate_plan`, `_decision`, `_Incident._restore_from_history`, `apply_plan`).
+  - `_read_csv_rows`로 CSV 읽기 중복 제거, `_register_proposal`에서 `_LOCK` 아래 `_prune_expired_proposals(now)`로 만료 후보 정리(`apply_plan`은 만료된 키의 `"제안이 만료되었습니다..."` 안내 유지).
+  - 정적 지표: 줄 수 `1,205 → 1,626` (`82`개 함수, 중복 정의 없음), 최장 함수 `143줄 → 64줄`(`apply_plan`), 제어문 최대 중첩(`elif` 평탄화 기준) `≤ 3`, 최대 줄 길이 `100`자, CRLF → LF 변환.
+- **Google Python Style Guide 및 문체 8원칙 적용**:
+  - 독스트링 첫 문장에 실제 동작을 적고 `run_agent`·`apply_plan` 등 주요 함수에 `Args:` / `Returns:` / `Raises:`를 명시.
+  - 버전 이력은 `DEVELOPMENT.md`로 분리하고 추상 표현(`도메인 판단`, `공개 계약`, `동결된 상수`, `우리 계층`)과 자명한 주석·1~3줄 헬퍼 독스트링 제거.
+  - 안전장치 설명을 실제 동작 범위로 한정(`_redact`: 4개 환경변수 길이 ≥ 4, `_LOCK`/`_PROPOSALS`: 단일 프로세스 메모리 내 스레드 동기화, `_atomic_replace`: `PermissionError` 3회 재시도).
+  - Python 식별자 전수 ASCII 영문 유지.
+- **검증 결과**: `evaluate.py 계산` **10/10**, 오프라인 회귀 **116건 실행, OK (`skipped=3`, `expected failures=0`)**, `data/plan.csv` SHA-256 `79E659E98A2BB1AFFFC66A996BDDD9D21B4E806068920C85F84DF80F811F63BB` 불변.
+
+## 발표·시연 먹통·외부 장애 대비책 설계안 (코드 미반영 — 후속 선택 과제)
+
+> 아래 6개 항목은 설계만 정리한 상태이며, 아직 코드에 반영하지 않았다.
+
+1. **다중 API 타임아웃 누적 블로킹 방지**: `safety.py`(30s×3회), `rag.py`(30s×3회×문서/질의), `agent.py`(30s×반복), `weather.py`(10s)가 직렬로 지연되지 않도록 요청 시작 시 `time.monotonic()` 기반 턴 전체 마감 시간(`TURN_DEADLINE_SECONDS=25~30`)을 도입하고, 시연 프로파일에서는 `attempts=1~2`, 단건 타임아웃 `8~10초`로 축소한다.
+2. **`embeddings.json` 콜드 스타트 및 반복 실패 차단**: 발표 전 `preflight` 점검으로 캐시 해시 정합성과 사전 생성을 확인하고, 같은 턴에서 임베딩 호출이 1회 실패하면 추가 검색을 중단해 `search_error`로 즉시 반환한다.
+3. **Gemini `429`(쿼터·RPM 초과) 및 네트워크 단절 전환**: 백업 API 키 환경변수 전환 절차를 마련하고, `429` 오류를 일반 `실행 환경 오류`와 구분한다. 완전 오프라인 비상 상황에서는 발표자 토글(`MARINE_OFFLINE_DEMO=1` 등)로 `app.py`의 기존 `mock_run_agent`로 전환하되 시연 모드 배너를 유지한다.
+4. **기상청 API 지연 및 날짜 범위(`0~3일`) 대응**: `weather.py`에 프로세스 내 단기 TTL 캐시(10~15분)를 두고 HTTP 타임아웃을 `4~5초`로 단축하며, 발표 전날/당일 `EVENT_DATE` 설정을 점검한다.
+5. **Windows 파일 잠금 시 승인 복구**: `PermissionError`로 `apply_plan`이 실패할 때 `_PROPOSALS` 후보는 유지되므로, 일반 I/O 오류와 구분해 `"파일이 다른 프로그램에서 열려 있을 수 있습니다"` 안내를 분리한다.
+6. **Streamlit 중복 클릭 및 데이터 원복**: 실행 중 버튼 비활성화 플래그로 중복 제출을 막고, 시연 후 `git checkout -- data/plan.csv`로 초기 계획으로 복구한다.
+
+## 팀원 측 에이전트 작업 재개 체크리스트
+
+1. 압축 해제 후 루트에서 오프라인 기준선을 먼저 실행한다(`evaluate.py 계산` 10/10, `unittest discover -s tests -v` 116건 OK).
+2. 다음 중 이번에 진행할 작업 하나만 선택한다:
+   - `V1.0` 실환경 마무리(`.env`의 `KMA_NX=99, KMA_NY=75`, `embeddings.json` 사전 생성, 허가 후 `evaluate.py` 12건 실호출)
+   - 역할 3 `app.py` UI 보완(내부 도구 과정 생략·단순화 시 **필수 연동 4규칙**과 `tests/test_review_ui.py` 버튼 라벨 유지)
+   - `V1.2` 위험 중단(`stop_work`) 시 지침 1회 best-effort 자동 첨부(`agent.py` 약 15줄)
+   - `V1.4` `data/plan.csv` 미존재/빈 파일에서 초기 계획 생성·최초 승인 저장(`agent.py` 약 25줄)
+   - 위 먹통·장애 대비책 6종 중 선택 반영
+3. 수정 후에는 공용 함수 7개 시그니처, `run_agent` 반환 6키, `data/plan.csv` 해시 불변, 오프라인 회귀 116건(또는 의도적으로 갱신된 테스트 전체) 통과를 확인한다.
